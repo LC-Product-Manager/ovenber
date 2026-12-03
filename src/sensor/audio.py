@@ -197,18 +197,36 @@ class AudioPipeline:
 
         try:
             raw = base64.b64decode(seg.get("audio_b64", ""))
-            sf = miniaudio.decode(raw)  # mp3 → PCM(sint16)
+            sf = miniaudio.decode(raw)  # mp3 → PCM(int16 array)
         except Exception as e:
             print(f"[音频] 解码失败: {e}")
             return
         try:
-            self._cur_stream = sd.OutputStream(
-                samplerate=sf.sample_rate, channels=sf.n_channels, dtype="int16"
-            )
+            import numpy as _np
+
+            nch = sf.nchannels                       # miniaudio 属性：nchannels（无下划线）
+            frames = _np.frombuffer(bytes(sf.samples), dtype=_np.int16).reshape(-1, nch)
+        except Exception as e:
+            print(f"[音频] 解码失败: {e}")
+            return
+        try:
+            self._cur_stream = sd.OutputStream(samplerate=sf.sample_rate, channels=nch, dtype="int16")
             self._cur_stream.start()
-            self._cur_stream.write(bytes(sf.samples))
+            # 150ms 一块写入（write 需 2D 帧数组：逐块切片），响应打断
+            block = 2400  # frames/block
+            total = frames.shape[0]
+            i = 0
+            while i < total:
+                if self._abort_play:
+                    break
+                j = min(i + block, total)
+                self._cur_stream.write(frames[i:j])
+                i = j
         except Exception as e:
             print(f"[音频] 播放失败: {e}")
+            import traceback
+
+            traceback.print_exc()
         finally:
             st, self._cur_stream = self._cur_stream, None
             try:
