@@ -37,9 +37,12 @@ SENTENCE_END = "。！？!?；;\n"
 _SENT_TARGET = 64  # 无标点长句强制切分（保流式）
 
 
-def _log_add(role: str, text: str, source: str) -> dict:
+def _log_add(role: str, text: str, source: str, speaker: str = "") -> dict:
     with _LOG_LOCK:
-        item = {"id": len(_LOG) + 1, "ts": time.time(), "role": role, "text": text, "source": source}
+        item = {
+            "id": len(_LOG) + 1, "ts": time.time(), "role": role,
+            "text": text, "source": source, "speaker": speaker,
+        }
         _LOG.append(item)
         if len(_LOG) > _MAX_LOG:
             del _LOG[: len(_LOG) - _MAX_LOG]
@@ -247,11 +250,13 @@ class ChatTurn:
         )
 
     def _speaker_label(self) -> str:
-        """日志展示用：带上说话人标记"""
+        """日志展示用：声纹=名字"""
         n = self.speaker.get("name") or ""
         by = self.speaker.get("by") or ""
-        tag = f"·{by}={n}" if (n or by) else ""
-        return self.source + tag
+        if not n and not by:
+            return ""
+        how = {"voice": "声纹", "face": "人脸"}.get(by, by)
+        return f"{how}={n}" if n else how
 
     async def _speak(self, text: str):
         """一句 → TTS → 发感知端（保序：await 完成再进下一句）。
@@ -274,6 +279,12 @@ async def run_turn(device_id: str | None, text: str, source: str, speaker: dict 
     ACTIVE[device_id or "console"] = turn
     try:
         await turn.run()
+    except Exception as e:
+        # 兜底：任何新 bug 都要在审计里可见，而不是静默丢对话
+        turn.full_reply = turn.full_reply or "（内部出错了，这轮对话没能完成）"
+        _log_add("assistant", turn.full_reply, source + "-error")
+        db.log_event("chat_error", {"error": f"{type(e).__name__}: {e}", "source": source,
+                                    "text": text[:80]})
     finally:
         ACTIVE.pop(device_id or "console", None)
     return turn

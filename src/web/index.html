@@ -856,9 +856,10 @@ let chatLastId = 0;
 function chatBubble(m){
   const mine = m.role === 'user';
   const src = m.source === 'voice' ? ' <span class="tag gray">语音</span>' : '';
+  const spk = (mine && m.speaker) ? ` <span class="tag cyan">${m.speaker}</span>` : '';
   const t = new Date(m.ts * 1000).toTimeString().slice(0,5);
   return `<div style="display:flex;flex-direction:column;align-items:${mine?'flex-end':'flex-start'};max-width:86%">
-    <div style="font-size:11px;color:var(--sub);margin:0 6px 3px">${mine?'我':'小桌'}${src} · ${t}</div>
+    <div style="font-size:11px;color:var(--sub);margin:0 6px 3px">${mine?'我':'小桌'}${src}${spk} · ${t}</div>
     <div style="background:${mine?'linear-gradient(135deg,#1d4a55,#1a3a5c)':'var(--panel)'};border:1px solid ${mine?'#2a5a66':'var(--line)'};border-radius:12px;border-top-right-radius:${mine?'3px':'12px'};border-top-left-radius:${mine?'12px':'3px'};padding:10px 14px;font-size:13.5px;line-height:1.7;word-break:break-word">${m.text.replace(/</g,'&lt;')}</div>
   </div>`;
 }
