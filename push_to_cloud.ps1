@@ -84,8 +84,12 @@ if (-not (Test-Path '.git')) {
     & $git init -b main
     if ($LASTEXITCODE -ne 0) { throw "git init 失败" }
 }
-$origin = & $git remote
-if ($origin -notmatch 'origin') { & $git remote add origin $Url }
+$originUrl = (& $git config --get remote.origin.url)
+if ($LASTEXITCODE -ne 0 -or -not $originUrl) {
+    & $git remote add origin $Url
+} elseif ($originUrl.Trim() -ne $Url.Trim()) {
+    & $git remote set-url origin $Url
+}
 
 # ---------- 改动检查与提交 ----------
 $status = (& $git status --porcelain) | Where-Object { $_ -notmatch '^\?\? (data/|models/|\.venv/|\.tools/git|\.temp/|config/config\.yaml|\.tools/cloud_token)' }
