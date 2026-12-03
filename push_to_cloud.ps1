@@ -74,9 +74,18 @@ Get-Content $nameFile | ForEach-Object {
 & $git config user.name  $ident['user']
 & $git config user.email $ident['email']
 
-# ---------- 凭据助手：用 -c 临时挂载（令牌不落任何参数） ----------
-$credHelper = "'.tools/git-credential.sh'"
-$gitArgs = @('-c', "credential.helper=$credHelper")
+# ---------- 凭据：从令牌源生成 git store 格式（内置store助手，无PATH依赖） ----------
+# cloud_token.txt 约定：两行=第一行用户名/第二行令牌；单行=令牌（用户名默认 git）
+$tLines = @(Get-Content $tokFile -Encoding UTF8 | Where-Object { $_.Trim() })
+$gUser = 'git'
+$gTok = ''
+if ($tLines.Count -ge 2) { $gUser = $tLines[0].Trim(); $gTok = $tLines[-1].Trim() }
+elseif ($tLines.Count -eq 1) { $gTok = $tLines[0].Trim() }
+if (-not $gTok) { throw "令牌文件为空：.tools\cloud_token.txt（第二行应为 ghp_ 开头的 PAT）" }
+$storeFile = Join-Path $PSScriptRoot '.tools\git_store.txt'
+("username=" + $gUser + "`npassword=" + $gTok) | Set-Content -Path $storeFile -NoNewline -Encoding UTF8
+$storeArg = 'store --file=' + ($storeFile -replace '\\', '/')
+$gitArgs = @('-c', "credential.helper=$storeArg")
 
 # ---------- 首次初始化 ----------
 if (-not (Test-Path '.git')) {

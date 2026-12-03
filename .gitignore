@@ -6,7 +6,10 @@ data/
 config/config.yaml
 
 # 云端令牌 —— 只存本机文件，绝不进仓库/网盘/聊天
+# .tools/cloud_token.txt 为用户创建的令牌源（两行：用户名+令牌 或 单行令牌）
 .tools/cloud_token.txt
+# 由 push/pull 脚本从令牌源生成的 git store 格式文件（含令牌，同纪律）
+.tools/git_store.txt
 
 # 机器本地的云端同步信息（push/pull 脚本自动生成，含仓库地址与身份）
 config/cloud_remote.txt

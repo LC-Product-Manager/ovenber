@@ -38,6 +38,20 @@ $git = _ensure_git
 $tokFile = '.tools\cloud_token.txt'
 $remoteFile = 'config\cloud_remote.txt'
 
+# ---------- 凭据：令牌源 → git store（与 push_to_cloud.ps1 同一约定，无PATH依赖） ----------
+function _store_args {
+    $tLines = @(Get-Content $tokFile -Encoding UTF8 | Where-Object { $_.Trim() })
+    $gUser = 'git'
+    $gTok = ''
+    if ($tLines.Count -ge 2) { $gUser = $tLines[0].Trim(); $gTok = $tLines[-1].Trim() }
+    elseif ($tLines.Count -eq 1) { $gTok = $tLines[0].Trim() }
+    if (-not $gTok) { throw "令牌文件为空：.tools\cloud_token.txt" }
+    $storeFile = Join-Path $PSScriptRoot '.tools\git_store.txt'
+    ("username=" + $gUser + "`npassword=" + $gTok) | Set-Content -Path $storeFile -NoNewline -Encoding UTF8
+    $storeArg = 'store --file=' + ($storeFile -replace '\\', '/')
+    return @('-c', "credential.helper=$storeArg")
+}
+
 # ---------- 首次（本机还没有.git）：从 config\cloud_remote.txt 克隆 ----------
 if (-not (Test-Path '.git')) {
     if (-not (Test-Path $remoteFile)) {
@@ -45,11 +59,12 @@ if (-not (Test-Path '.git')) {
     }
     $Url = (Get-Content $remoteFile -Raw).Trim()
     if (-not (Test-Path $tokFile)) {
-        throw "缺少令牌文件 .tools\cloud_token.txt（从推送机复制，或到 Gitee 生成自己的）"
+        throw "缺少令牌文件 .tools\cloud_token.txt（从推送机复制，或到 GitHub 生成自己的 PAT）"
     }
+    $srv = _store_args
     Write-Host "首次拉取：clone $Url ..."
     Push-Location (Split-Path $PSScriptRoot)
-    & $git -c "credential.helper='.tools/git-credential.sh'" clone $Url (Split-Path $PSScriptRoot -Leaf) 2>$null
+    & $git @($srv + @('clone', $Url, (Split-Path $PSScriptRoot -Leaf)))
     Pop-Location
     # clone 到了父目录同名文件夹 → 内容并入当前目录
     $tmp = Join-Path (Split-Path $PSScriptRoot) (Split-Path $PSScriptRoot -Leaf)
@@ -62,7 +77,7 @@ if (-not (Test-Path '.git')) {
 } else {
     # ---------- 常规：fetch + 快进合并 ----------
     $gitArgs = @()
-    if (Test-Path $tokFile) { $gitArgs = @('-c', "credential.helper='.tools/git-credential.sh'") }
+    if (Test-Path $tokFile) { $gitArgs = _store_args }
     Write-Host "拉取云端更新 ..."
     & $git @gitArgs fetch origin
     if ($LASTEXITCODE -ne 0) { throw "fetch 失败（网络/令牌）" }
