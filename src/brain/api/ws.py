@@ -176,6 +176,45 @@ async def _handle_speech(device_id: str, data: dict) -> None:
     await _chat.run_turn(device_id, text, "voice", speaker=spk)
 
 
+async def _guard_check(device_id: str, person: dict | None) -> dict | None:
+    """值守引擎插桩：face_event 后判定（home/未启用时零负担直退）"""
+    try:
+        from src.brain import guard as _guard
+
+        return _guard.on_face(person)
+    except Exception as e:
+        db.log_event("guard_error", {"e": str(e)[:80]})
+        return None
+
+
+async def _guard_publish(alert: dict | None) -> None:
+    """告警事件 → 语音播报（voice_alert 打开时）"""
+    if not alert:
+        return
+    print(f"[值守] {alert.get('level')}: {alert.get('msg')}")
+    try:
+        g = db.get_setting("guard") or {}
+        if not (g.get("voice_alert", True)):
+            return
+        import asyncio as _aio
+        import base64 as _b64
+
+        from src.brain.engines import tts_engine
+
+        dev = hub.first_online()
+        if not dev:
+            return
+        fmt, d = await _aio.to_thread(tts_engine.synth, alert.get("msg", ""))
+        if fmt == "mp3" and d:
+            await hub.send_to(dev, protocol.make(
+                protocol.TTS_PLAY, "brain",
+                {"seq": 2, "fmt": "mp3", "audio_b64": _b64.b64encode(d).decode("ascii"),
+                 "text": alert.get("msg", "")},
+            ))
+    except Exception as e:
+        db.log_event("guard_say_error", {"e": str(e)[:80]})
+
+
 async def _handle_face_event(device_id: str, data: dict) -> None:
     """face_event：感知端发来的『裁剪人脸小图 + 位置』→ 提特征 → 全库比对 → 广播 + 更新在镜状态。
     铁律：只在内存/日志处理，不落盘任何图像。"""
@@ -195,10 +234,11 @@ async def _handle_face_event(device_id: str, data: dict) -> None:
     }
     b64 = data.get("face_b64") or ""
     if not b64:
-        # 无人脸心跳帧：清空在镜人物
+        # 无人脸心跳帧：清空在镜人物 + 值守引擎重置在场计时
         if VISION_STATE.get("person"):
             VISION_STATE["person"] = None
             db.log_event("person_left", {"device_id": device_id})
+        _guard_publish(await _guard_check(device_id, None))
         return
     try:
         raw = base64.b64decode(b64.split(",", 1)[-1])
@@ -227,6 +267,9 @@ async def _handle_face_event(device_id: str, data: dict) -> None:
     }
     VISION_STATE["person"] = person
     VISION_STATE["last_event_ts"] = _time.time()
+
+    # 值守引擎判定（返回告警事件时由广播协程播报，不阻塞识别链路）
+    _guard_publish(await _guard_check(device_id, person))
 
     # 预览图（内存，不落盘）：降采样给管理窗口实时预览
     try:

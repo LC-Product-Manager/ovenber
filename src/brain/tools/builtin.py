@@ -393,6 +393,27 @@ def _tool_weather(city: str = "泸州") -> dict:
 
 
 # ============================================================
+# 4b) guard_mode：值守布防/撤防（口头控制）
+# ============================================================
+
+def _tool_guard_mode(action: str = "status", mode: str = "") -> dict:
+    """action: status | arm（布防，mode 可 away|night）| disarm（撤防回家）"""
+    from src.brain import guard
+
+    if action == "arm":
+        m = mode if mode in ("away", "night") else "away"
+        g = guard.configure(mode=m)
+        return {"ok": True, "result": f"已布防（{g['mode_cn']}），陌生人会语音提醒并记录。祝顺利" if m == "night" else f"已布防（{g['mode_cn']}模式）。家里有人出现会提醒你，回来后记得说「我回来了」撤防"}
+    if action == "disarm":
+        g = guard.configure(mode="home")
+        return {"ok": True, "result": "已撤防（在家模式），解除布防。欢迎回家"}
+    g = guard.state()
+    al = guard.events(1)
+    recent = f"最近一条告警：{al[0]['msg']}（{al[0]['time']}）" if al else "暂无告警记录"
+    return {"ok": True, "result": f"值守状态：{g['mode_cn']}（{g['since_cn']} 起），语音提醒{'开' if g['voice_alert'] else '关'}。{recent}"}
+
+
+# ============================================================
 # 5) organize_desktop —— dry-run / execute / undo
 # ============================================================
 
@@ -685,6 +706,11 @@ register(
     "weather", "查询城市实况天气（nmc 官方站 2522 城市毫秒级，wttr.in 兜底，免密钥）",
     {"city": "城市名，支持市/县/区全称或简称，默认泸州"},
     _tool_weather,
+)
+register(
+    "guard_mode", "值守模式开关：用户说「我要出门了/布防/看好家」→ arm（白天默认away，说「我要睡了/晚安」也 arm 且 mode=night）；说「我回来了/到家了/撤防」→ disarm；问「值守状态」→ status",
+    {"action": "arm|disarm|status", "mode": "布防目标模式 away|night，默认 away"},
+    _tool_guard_mode,
 )
 register(
     "organize_desktop", "整理桌面/下载目录的文件（按类型归类到「整理」文件夹）。危险操作：必须先 phase=preview 获得token，用户确认后才能 phase=execute",

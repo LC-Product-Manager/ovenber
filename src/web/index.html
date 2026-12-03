@@ -119,6 +119,26 @@ textarea{resize:vertical;min-height:64px}
   animation:fade .2s ease;max-width:340px}
 .toast.ok{border-left-color:var(--ok)} .toast.err{border-left-color:var(--err)} .toast.warn{border-left-color:var(--warn)}
 .loading{color:var(--sub);font-size:12.5px;padding:20px;text-align:center}
+
+/* 值守 */
+.guard-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:14px 0}
+.gcard{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:14px 10px;text-align:center;
+  cursor:pointer;transition:.15s;font-family:inherit;color:var(--sub)}
+.gcard .gname{font-size:15px;font-weight:700;color:var(--txt);margin-bottom:4px}
+.gcard .gsub{font-size:11.5px;line-height:1.6}
+.gcard:hover{border-color:var(--acc)}
+.gcard.on{border-color:var(--acc);background:linear-gradient(180deg,rgba(38,198,218,.12),var(--panel2));
+  box-shadow:0 0 0 1px rgba(38,198,218,.3) inset}
+.gcard.on .gname{color:var(--acc)}
+.guard-opts{display:flex;gap:16px;flex-wrap:wrap;align-items:center;font-size:13px;color:var(--txt);margin:8px 0 2px}
+.guard-opts label{display:flex;gap:7px;align-items:center;cursor:pointer;margin:0}
+.sceneline{font-size:13px;margin:12px 0 4px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;color:var(--txt)}
+.al-item{display:flex;gap:10px;align-items:baseline;border:1px solid var(--line);border-left:3px solid var(--acc);
+  border-radius:8px;padding:10px 14px;margin-bottom:8px;background:var(--panel2);font-size:13px;line-height:1.6}
+.al-item .al-t{flex-shrink:0;color:var(--sub);font-size:11.5px}
+.al-item .al-lv{flex-shrink:0;font-weight:700}
+.al-item.alert{border-left-color:var(--err)} .al-item.alert .al-lv{color:var(--err)}
+.al-item.info{border-left-color:var(--acc2)} .al-item.info .al-lv{color:var(--acc2)}
 </style>
 </head>
 <body>
@@ -363,12 +383,24 @@ desktop.ini
 <section id="tab-guard">
   <div class="panel">
     <h2>值守面板</h2>
-    <div class="desc">布防后：检出陌生人 → 声光提示 + 截图存档 + 推送手机（同样的人 10 分钟内不重复告警）。</div>
-    <div class="empty">
-      <span class="glyph">⌾</span>
-      值守模块未上线 —— Phase 1 · Step 5 上线状态机（在家 / 外出布防 / 夜间三模式与告警记录流）。<br>
-      当前模式（默认）：<span class="tag gray" id="guardModeTag">在家</span>
+    <div class="desc">三模式状态机。布防后：陌生人持续在场 2 秒即告警（语音+记录）；同类事件 60 秒内不重复；外出时已确认成员到家转为温和通知。</div>
+    <div class="guard-grid">
+      <button class="gcard" data-mode="home"><div class="gname">在家</div><div class="gsub">默认 · 不告警</div></button>
+      <button class="gcard" data-mode="away"><div class="gname">外出布防</div><div class="gsub">家人到家→通知<br>陌生人→告警</div></button>
+      <button class="gcard" data-mode="night"><div class="gname">夜间</div><div class="gsub">陌生人→告警<br>家人起夜不打扰</div></button>
     </div>
+    <div class="guard-opts">
+      <label><input type="checkbox" id="guardEnabled"> 值守启用</label>
+      <label><input type="checkbox" id="guardVoice"> 告警语音播报</label>
+      <span style="color:var(--sub);font-size:12px">布防起 <b id="guardSince">--</b></span>
+    </div>
+    <div class="sceneline" id="guardScene">读取中…</div>
+    <div class="note">对它说「我要出门了 / 我回来了 / 我要睡了」同样生效（对话工具）；语音播报可关（如夜间会议）。不留存任何图像。</div>
+  </div>
+  <div class="panel">
+    <h2>告警记录（最近 12 条）</h2>
+    <div id="guardAlerts" class="loading">加载中…</div>
+    <div class="note">红色 = 陌生人告警；蓝色 = 家人到家通知（仅外出模式）。</div>
   </div>
 </section>
 
@@ -586,11 +618,51 @@ $('#secForm').onsubmit = async ev=>{
   catch(e){ toast(e.message,'err'); }
 };
 
+/* ---------- 值守 ---------- */
+const MODE_CN = {home:'在家', away:'外出布防', night:'夜间'};
+const VERDICT_CN = {confirmed:'成员确认', suspect:'疑似成员', stranger:'陌生人'};
+let guardBusy = false;
 async function loadGuards(){
-  try{ const g = await req('/api/guard');
-       $('#guardModeTag').textContent = ({home:'在家',away:'外出布防',night:'夜间'})[g.mode]||g.mode; }
-  catch(e){}
+  try{
+    if (guardBusy) return;
+    const g = await req('/api/guard');
+    document.querySelectorAll('.gcard').forEach(c=>c.classList.toggle('on', c.dataset.mode === g.mode));
+    $('#guardEnabled').checked = !!g.enabled;
+    $('#guardVoice').checked  = !!g.voice_alert;
+    $('#guardSince').textContent = (g.mode==='home') ? '--（未布防）' : (g.since_cn || '--');
+    const cam = g.camera_online
+      ? '<span class="tag green">传感器在线</span>' : '<span class="tag gray">传感器离线</span>';
+    const p = g.person;
+    const inScene = p
+      ? `在镜：${p.name || '未知'} <span class="tag ${p.verdict==='confirmed'?'green':(p.verdict==='stranger'?'amber':'gray')}">${VERDICT_CN[p.verdict] || p.verdict}</span>`
+      : '在镜：无人';
+    $('#guardScene').innerHTML = cam + ' · ' + inScene;
+    const list = g.alerts || [];
+    $('#guardAlerts').innerHTML = list.length
+      ? list.map(a=>`<div class="al-item ${a.level}"><span class="al-t">${a.time}</span><span class="al-lv">${a.level==='alert'?'告警':'通知'}</span><span>${a.msg}</span></div>`).join('')
+      : '<div class="loading" style="padding:12px 0">暂无告警 —— 布防后陌生人出现会出现在这里</div>';
+  }catch(e){ $('#guardScene').textContent = '值守服务读取失败：' + e.message; }
 }
+document.querySelectorAll('.gcard').forEach(c=>{
+  c.onclick = async ()=>{
+    if (guardBusy) return; guardBusy = true; c.classList.add('on');
+    try{
+      await req('/api/guard', {method:'PUT', body: JSON.stringify({mode: c.dataset.mode})});
+      toast('已切换：' + MODE_CN[c.dataset.mode] + (c.dataset.mode==='home' ? '（撤防）' : '（布防）'));
+    }catch(e){ toast(e.message,'err'); }
+    guardBusy = false; loadGuards();
+  };
+});
+$('#guardEnabled').onchange = async ev=>{
+  try{ await req('/api/guard',{method:'PUT',body:JSON.stringify({enabled: ev.target.checked})});
+       toast(ev.target.checked?'值守已启用':'值守已暂停'); loadGuards(); }
+  catch(e){ toast(e.message,'err'); ev.target.checked = !ev.target.checked; }
+};
+$('#guardVoice').onchange = async ev=>{
+  try{ await req('/api/guard',{method:'PUT',body:JSON.stringify({voice_alert: ev.target.checked})});
+       toast(ev.target.checked?'告警将语音播报':'告警只记录不发声'); loadGuards(); }
+  catch(e){ toast(e.message,'err'); ev.target.checked = !ev.target.checked; }
+};
 
 /* ---------- 身份库：成员管理 + 注册流程 ---------- */
 let reg = { id: null, name: '', mode: null, stream: null, shots: 0, busy: false, pollTimer:null };
@@ -944,8 +1016,9 @@ async function saveKeys(){
 }
 
 /* ---------- 启动 ---------- */
-renderPresets(); loadProviders(); loadSecurity(); loadGuards(); loadStatus(); loadIdentities(); loadChat(); loadKeys();
-setInterval(loadStatus, 3000);
+  renderPresets(); loadProviders(); loadSecurity(); loadGuards(); loadStatus(); loadIdentities(); loadChat(); loadKeys();
+  setInterval(loadStatus, 3000);
+  setInterval(loadGuards, 5000);
 setInterval(renderVision, 1500); renderVision();
 setInterval(loadChat, 1200);
 </script>

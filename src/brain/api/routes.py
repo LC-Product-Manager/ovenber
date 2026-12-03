@@ -705,9 +705,36 @@ def vision_state():
     }
 
 
-# ---------- 值守（Phase 1 · Step 5 上线状态机） ----------
+# ---------- 值守（Phase 1 · Step 5 三模式状态机） ----------
+
+from src.brain import guard as _guard  # noqa: E402
+
+
+class GuardBody(BaseModel):
+    mode: str = ""                       # home | away | night
+    enabled: Optional[bool] = None
+    voice_alert: Optional[bool] = None
+
 
 @router.get("/api/guard")
-def guard():
-    g = db.get_setting("guard")
-    return {**g, "deployed": False, "note": "Phase 1 · Step 5 上线布防状态机"}
+def guard_get():
+    now = time.time()
+    p = VISION_STATE.get("person")
+    if p and now - p.get("ts", 0) > 30:
+        p = None
+    cam = VISION_STATE.get("camera")
+    camera_online = bool(cam and now - cam.get("ts", 0) <= 30)
+    return {
+        **_guard.state(),
+        "camera_online": camera_online,
+        "person": p,
+        "alerts": _guard.events(12),
+    }
+
+
+@router.put("/api/guard")
+def guard_put(b: GuardBody):
+    if b.mode and b.mode not in ("home", "away", "night"):
+        raise HTTPException(400, "mode 取值 home|away|night")
+    g = _guard.configure(mode=b.mode, enabled=b.enabled, voice_alert=b.voice_alert)
+    return {"ok": True, **g}
