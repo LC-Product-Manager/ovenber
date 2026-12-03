@@ -569,6 +569,27 @@ def stream_status(iid: str):
     }
 
 
+# ---------- 工具（Step 4） ----------
+
+from src.brain import tools as _tools  # noqa: F401  触发注册
+
+
+@router.get("/api/tools")
+def tools_list():
+    from src.brain.tools.registry import pending, tool_manifest
+
+    return {"tools": tool_manifest(), "pending_confirms": pending()}
+
+
+@router.post("/api/tools/{name}")
+def tools_run(name: str, args: dict = {}):
+    """调试用途：直接调工具（对话页内部走 chat，不经此）"""
+    from src.brain.tools import call_tool
+
+    r = call_tool(name, args or {})
+    return {"ok": bool(r.get("_ok", r.get("ok"))), "result": (r.get("result") or r.get("error"))}
+
+
 # ---------- 对话（文字交互 · 语音同链路） ----------
 
 from src.brain import chat as _chat

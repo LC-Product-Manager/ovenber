@@ -1,0 +1,549 @@
+"""六个 Agent 工具实现。
+
+安全分级：
+    play_music / tell_story / find_person / weather —— 只读或纯生成，无毒
+    organize_desktop —— 移动文件：dry-run 先行 + 一次性令牌 + manifest 撤销
+    clean_disk      —— 删除：白名单 + 回收站 + dry-run + 令牌 + 审计
+"""
+from __future__ import annotations
+
+import base64
+import datetime as _dt
+import hashlib
+import json
+from pathlib import Path
+
+from src.brain import db
+from src.brain.tools.registry import call_tool, issue_token, register, spend_token
+from src.common.paths import PROJECT_ROOT
+
+MUSIC_DIRS = [PROJECT_ROOT / "music", Path.home() / "Music"]
+AUDIO_EXT = {".mp3", ".flac", ".wav", ".ogg"}
+
+
+def _sec_setting() -> dict:
+    s = db.get_setting("security", {}) or {}
+    return s
+
+
+def _resolve_in_root(p: Path) -> Path:
+    return p if p.is_absolute() else (PROJECT_ROOT / p)
+
+
+# ============================================================
+# 1) play_music：本地曲库模糊匹配 + 通过既有 TTS 通道下发播放
+# ============================================================
+
+def _scan_music() -> list[dict]:
+    out = []
+    for d in MUSIC_DIRS:
+        if d.exists():
+            for f in sorted(d.rglob("*")):
+                if f.is_file() and f.suffix.lower() in AUDIO_EXT:
+                    rel = str(f.relative_to(d))
+                    out.append({"path": str(f), "dir": str(d), "rel": rel, "name": f.stem, "size": f.stat().st_size})
+    return out
+
+
+def _tool_play_music(query: str = "", action: str = "play", shuffle: bool = False) -> dict:
+    """action: play | list | stop"""
+    from src.brain.api.ws import hub
+    from src.common import protocol
+
+    if action == "stop":
+        dev = hub.first_online()
+        if dev:
+            import asyncio
+
+            # 在事件循环外调用：用队列带回去
+            from src.brain.api import routes as _r  # noqa
+
+        # 直接发 TTS_STOP（同步走 send 需要协程；借 ws 的注册表写个同步发送器）
+        sync_send(dev, protocol.make(protocol.TTS_STOP, "brain", {}))
+        return {"ok": True, "result": "已停止播放"}
+
+    songs = _scan_music()
+    if not songs:
+        return {"ok": False, "error": "曲库是空的 —— 把歌曲文件放进项目 music/ 文件夹（支持 mp3/flac/wav），或系统「音乐」文件夹"}
+    if action == "list":
+        names = [s["rel"] for s in songs[:30]]
+        return {"ok": True, "result": json.dumps({"count": len(songs), "sample": names}, ensure_ascii=False)}
+
+    # 选择：query 模糊匹配；空则随机/第一首
+    import random
+
+    if query:
+        q = query.strip().lower()
+        hits = [s for s in songs if q and (q in s["name"].lower() or q in s["rel"].lower())]
+        if not hits:
+            return {"ok": False, "error": f"没找到匹配「{query}」的歌。曲库共 {len(songs)} 首，说 \"看看曲库\" 列给你"}
+        song = random.choice(hits) if shuffle else hits[0]
+    else:
+        song = random.choice(songs) if shuffle else songs[0]
+
+    # 读文件 → base64 → TTS_PLAY（大文件分块下发上限 12MB；超限提示）
+    try:
+        data = Path(song["path"]).read_bytes()
+    except Exception as e:
+        return {"ok": False, "error": f"读文件失败: {e}"}
+    if len(data) > 14 * 1024 * 1024:
+        return {"ok": False, "error": f"「{song['name']}」文件太大（{len(data)//1048576}MB），请换小文件或压缩版"}
+
+    dev = hub.first_online()
+    if not dev:
+        return {"ok": False, "error": "感知端不在线（语音播报通道也是它）——先运行 start.ps1"}
+    fmt = song["path"].rsplit(".", 1)[-1].lower()
+    msg = protocol.make(
+        protocol.TTS_PLAY, "brain",
+        {
+            "seq": 900, "fmt": "music",
+            "audio_b64": base64.b64encode(data).decode("ascii"),
+            "text": f"正在播放 {song['name']}",
+            "src": "music",
+            "name": song["name"],
+        },
+    )
+    sync_send(dev, msg)
+    db.log_event("music_play", {"name": song["name"], "size": len(data)})
+    return {"ok": True, "result": f"已开始播放「{song['name']}」（{song['rel']}）"}
+
+
+def sync_send(device_id: str, msg: dict) -> bool:
+    """从同步代码向感知端发消息（借 uvicorn 的 loop）"""
+    from src.brain.api.ws import _loop_ref
+
+    loop = _loop_ref()
+    if loop is None:
+        return False
+    import asyncio
+    import json as _j
+
+    asyncio.run_coroutine_threadsafe(
+        _ws_send(device_id, _j.dumps(msg, ensure_ascii=False)), loop
+    )
+    return True
+
+
+async def _ws_send(device_id: str, text: str) -> None:
+    from src.brain.api.ws import hub
+
+    d = hub._devices.get(device_id)
+    if d:
+        try:
+            await d["ws"].send_text(text)
+        except Exception:
+            pass
+
+
+# ============================================================
+# 2) tell_story：生成为主，非 LLM 调用(它已会)——这里做长度+分章播报控制约定
+# ============================================================
+
+def _tool_tell_story(theme: str = "", audience: str = "", length: str = "短") -> dict:
+    """故事由 LLM 自己写（它正握着上下文）；本工具只做“要更长的篇幅许可”返回。
+    返回一个说明，让 LLM 直接输出长文，TTS 链路会自动分句播报。"""
+    note = {
+        "短": "80~150字，1~2分钟",
+        "中": "250~400字，3~5分钟",
+        "长": "600字以上，分章节，每章末尾停顿",
+    }
+    return {
+        "ok": True,
+        "result": (
+            f"许可：现在直接完整讲这个故事，不要调用任何工具，把整个故事写出来。"
+            f"主题：{theme or '你来定'}；受众：{audience or '成人'}；篇幅：{note.get(length, note['短'])}。"
+            f"写完故事本身，结尾附一句\"故事讲完了\"。"
+        ),
+    }
+
+
+# ============================================================
+# 3) find_person：在镜人物（借现有视觉管线最近一次识别）
+# ============================================================
+
+def _tool_find_person(name: str = "") -> dict:
+    from src.brain.api.routes import VISION_STATE
+
+    p = (VISION_STATE or {}).get("person") or {}
+    if not p or p.get("ts", 0) < 1:
+        secs = 30
+    else:
+        secs = int(_now() - p.get("ts", 0))
+    if not p or secs > 25:
+        return {"ok": False, "error": "现在画面里没有人（摄像头视角内无人在场）"}
+
+    found = p.get("name") or "陌生人"
+    if name and name not in found:
+        return {
+            "ok": True,
+            "result": (
+                f"画面里有一位「{found}」（相似度{round(p.get('similarity',0)*100)}%），"
+                f"但不是要找的「{name}」。位置：{'画面' + _pos_cn(p.get('pos_h'))}"
+            ),
+        }
+    return {
+        "ok": True,
+        "result": (
+            f"找到了：画面里是「{found}」（相似度 {round(p.get('similarity',0)*100)}%，检测分 {p.get('detect_score')}）。"
+            f"位置：{'画面' + _pos_cn(p.get('pos_h'))}。状态：{'已识别' if p.get('verdict')=='confirmed' else ('疑似' if p.get('verdict')=='suspect' else '陌生人')}"
+        ),
+    }
+
+
+def _pos_cn(h):
+    if h is None:
+        return "中间偏近处（无角度数据）"
+    if h < 0.35:
+        return "左侧"
+    if h > 0.65:
+        return "右侧"
+    return "中间"
+
+
+def _now():
+    import time
+
+    return time.time()
+
+
+# ============================================================
+# 4) weather：免费公开接口 wttr.in 的 JSON（免Key）
+#    说明：查询功能属正常工具；数据仅供参考
+# ============================================================
+
+def _tool_weather(city: str = "泸州") -> dict:
+    import requests as rq
+
+    try:
+        r = rq.get(
+            f"https://wttr.in/{city}?format=j1&lang=zh",
+            timeout=10,
+            headers={"User-Agent": "xiaozhuo-agent"},
+        )
+        if r.status_code != 200:
+            return {"ok": False, "error": f"天气服务返回 {r.status_code}"}
+        j = r.json()
+        cur = j.get("current_condition", [{}])[0]
+        today = (j.get("weather") or [{}])[0]
+        return {
+            "ok": True,
+            "result": (
+                f"{city}：{cur.get('lang_zh', [{}])[0].get('value', cur.get('weatherDesc',[{}])[0].get('value',''))}，"
+                f"气温 {cur.get('temp_C')}°C（体感 {cur.get('FeelsLikeC')}°C），"
+                f"湿度 {cur.get('humidity')}%，风 {cur.get('windspeedKmph')}km/h；"
+                f"今日 {today.get('mintempC','')}~{today.get('maxtempC','')}°C"
+            ),
+        }
+    except Exception as e:
+        return {"ok": False, "error": f"天气服务不可达: {type(e).__name__}"}
+
+
+# ============================================================
+# 5) organize_desktop —— dry-run / execute / undo
+# ============================================================
+
+def _organize_digest(scope: list, plan: dict) -> str:
+    return hashlib.md5(json.dumps({"s": scope, "p": plan}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def _organize_dirs() -> list:
+    s = _sec_setting()
+    dirs = []
+    for d in s.get("organize_dirs", ["~/Desktop"]):
+        import os
+
+        p = Path(os.path.expanduser(str(d)))
+        if p.exists():
+            dirs.append(p)
+    return dirs
+
+
+CAT_MAP = {
+    "文档": {".doc", ".docx", ".pdf", ".txt", ".md", ".xls", ".xlsx", ".ppt", ".pptx", ".csv"},
+    "图片": {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".heic"},
+    "视频": {".mp4", ".mov", ".avi", ".mkv", ".flv", ".wmv"},
+    "音乐": {".mp3", ".flac", ".wav", ".ogg", ".m4a"},
+    "压缩包": {".zip", ".rar", ".7z", ".tar", ".gz"},
+    "安装包": {".exe", ".msi", ".apk"},
+}
+
+
+def _classify(p: Path) -> str:
+    ex = p.suffix.lower()
+    for cat, exts in CAT_MAP.items():
+        if ex in exts:
+            return cat
+    return "其他"
+
+
+def _tool_organize(phase: str = "preview", scope: str = "desktop", token: str = "") -> dict:
+    """scope: desktop | downloads | both（受安全授权页目录集约束）"""
+    if scope not in ("desktop", "downloads", "both"):
+        return {"ok": False, "error": "scope 取值 desktop|downloads|both"}
+    dirs = _organize_dirs()
+    picked = []
+    for d in dirs:
+        dl = d.name.lower()
+        if (scope in ("desktop", "both") and "desktop" in dl) or (scope in ("downloads", "both") and "download" in dl):
+            picked.append(d)
+    if not picked:
+        return {"ok": False, "error": "安全授权里没有启用对应目录（去管理窗口-安全授权勾选并保存）"}
+
+    s = _sec_setting()
+    exclude = set(s.get("organize_exclude", []))
+    skip_new_days = 3   # 最近 3 天新建的不动（正在用的文件）
+
+    items = []
+    for d in picked:
+        for f in sorted(d.iterdir()):
+            if not f.is_file():
+                continue
+            if f.suffix.lower() in exclude or f.name in exclude or f.name.startswith("."):
+                continue
+            try:
+                import time as _t
+
+                if _t.time() - f.stat().st_mtime < skip_new_days * 86400:
+                    continue
+                if (datetime.datetime.now() - datetime.datetime.fromtimestamp(f.stat().st_ctime)).days < skip_new_days:
+                    continue
+            except Exception:
+                pass
+            cat = _classify(f)
+            items.append({
+                "src": str(f), "name": f.name, "cat": cat,
+                "dir": picked[0].name if picked else "",
+                "dst": str(picked[0] / "整理" / cat / f.name),
+            })
+    plan = {"move": items[:80], "total": len(items)}
+
+    if phase != "execute":
+        # dry-run：给摘要 + 一次性令牌
+        digest = _organize_digest(scope, {"n": len(items), "first": items[0]["src"] if items else ""})
+        tok = issue_token("organize_desktop", digest)
+        preview = [
+            {"file": i["name"], "to": i["cat"], "size_kb": _try_kb(i["src"])}
+            for i in items[:12]
+        ]
+        return {
+            "ok": True,
+            "phase": "preview",
+            "result": json.dumps({
+                "count": len(items),
+                "sample": preview,
+                "token": tok,
+                "hint": f"预览完成：共 {len(items)} 个文件待归类。将 token 传回来并以 phase=execute 执行；用户口头确认后才能执行",
+            }, ensure_ascii=False),
+        }
+
+    # execute：消费令牌 + 兜底回收站式移动（移动不可逆?——移动可逆，但落到“整理”子目录；
+    # manifest 记录 src→dst 支持撤销）
+    digest = _organize_digest(scope, {"n": len(items), "first": items[0]["src"] if items else ""})
+    ok, msg = spend_token("organize_desktop", digest, token or "")
+    if not ok:
+        return {"ok": False, "error": msg}
+
+    moved, manifest = 0, []
+    for it in items[:80]:
+        try:
+            src = Path(it["src"])
+            dst = Path(it["dst"])
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():   # 重名加序号
+                dst = dst.with_name(f"{dst.stem}_{int(_now()*1000)%99999}{dst.suffix}")
+            src.rename(dst)
+            manifest.append({"src": str(src), "dst": str(dst)})
+            moved += 1
+        except Exception as e:
+            db.log_event("organize_err", {"f": it["src"], "e": str(e)[:80]})
+    # 写 manifest（可撤销）
+    if manifest:
+        mid = int(_now() * 1000) % 1000000
+        mf = db.get_setting("organize_manifests", [])
+        mf.append({"id": mid, "ts": _now(), "moves": manifest})
+        db.set_setting("organize_manifests", mf[-20:])
+    db.log_event("organize_executed", {"scope": scope, "moved": moved})
+    return {"ok": True, "phase": "execute", "result": f"已整理 {moved} 个文件到「整理/」分类目录，说\"撤销刚才的整理\"可还原"}
+
+
+def _tool_undo_organize() -> dict:
+    mf = db.get_setting("organize_manifests", [])
+    if not mf:
+        return {"ok": False, "error": "没有可撤销的整理记录"}
+    last = mf[-1]
+    back = 0
+    for mv in last.get("moves", []):
+        try:
+            s, d = Path(mv["src"]), Path(mv["dst"])
+            if d.exists():
+                s.parent.mkdir(parents=True, exist_ok=True)
+                if s.exists():
+                    s = s.with_name(f"{s.stem}_还原{int(_now()*1000)%9999}{s.suffix}")
+                d.rename(s)
+                back += 1
+        except Exception:
+            pass
+    mf.pop()
+    db.set_setting("organize_manifests", mf)
+    db.log_event("organize_undone", {"restored": back})
+    return {"ok": True, "result": f"已还原 {back} 个文件到原位置"}
+
+
+def _try_kb(p) -> int:
+    try:
+        return Path(p).stat().st_size // 1024
+    except Exception:
+        return 0
+
+
+# ============================================================
+# 6) clean_disk —— 白名单 + dry-run + 回收站
+# ============================================================
+
+CLEAN_TARGETS = {
+    "temp": ("系统临时目录 %TEMP%", lambda: [Path(__import__("os").environ.get("TEMP", ""))] if __import__("os").environ.get("TEMP") else []),
+    "browser_cache": ("浏览器缓存", lambda: _browser_cache_dirs()),
+    "thumbnails": ("缩略图缓存", lambda: [Path.home() / "AppData" / "Local" / "Microsoft" / "Windows" / "Explorer"]),
+}
+
+
+def _browser_cache_dirs() -> list:
+    base = Path.home() / "AppData" / "Local"
+    out = []
+    for bid in ("Google/Chrome/User Data/Default/Cache", "Google/Chrome/User Data/Default/Code Cache",
+                "Microsoft/Edge/User Data/Default/Cache", "Microsoft/Edge/User Data/Default/Code Cache"):
+        p = base / bid
+        if p.exists():
+            out.append(p)
+    return out
+
+
+def _clean_digest(target: str, n: int) -> str:
+    return hashlib.md5(f"{target}:{n}".encode()).hexdigest()[:16]
+
+
+def _tool_clean(phase: str = "preview", target: str = "temp", token: str = "") -> dict:
+    s = _sec_setting()
+    enabled = (s.get("clean_targets") or {})
+    allowed = {k for k, v in enabled.items() if v}
+    if target not in CLEAN_TARGETS or target not in allowed:
+        return {"ok": False, "error": f"「{target}」未在安全授权中启用（管理窗口-安全授权勾选后保存）"}
+
+    label, dirs_fn = CLEAN_TARGETS[target]
+    dirs = [d for d in dirs_fn() if d and d.exists()]
+    if not dirs:
+        return {"ok": False, "error": f"{label}：没有可清理的目录"}
+
+    # 扫描（只统计，不动文件）
+    files, total = [], 0
+    for d in dirs:
+        for f in sorted(d.rglob("*")):
+            if f.is_file():
+                try:
+                    sz = f.stat().st_size
+                except Exception:
+                    continue
+                total += sz
+                files.append(str(f))
+                if len(files) >= 400:
+                    break
+        if len(files) >= 400:
+            break
+
+    n = len(files)
+    gb = total / 1024 ** 3
+    if phase != "execute":
+        digest = _clean_digest(target, n)
+        tok = issue_token("clean_disk", digest)
+        return {
+            "ok": True, "phase": "preview",
+            "result": json.dumps({
+                "target": label, "files": n, "size_gb": round(gb, 2),
+                "token": tok,
+                "hint": "预览完成（文件数/体积）。待用户确认后传 token 以 phase=execute 执行；删除进回收站",
+            }, ensure_ascii=False),
+        }
+
+    ok, msg = spend_token("clean_disk", _clean_digest(target, n), token or "")
+    if not ok:
+        return {"ok": False, "error": msg}
+
+    # 删除 = 回收站（send2trees 缺失时以系统回收站 API 兜底：微软.VisualBasic FileSystem）
+    deleted, freed, errs = 0, 0, 0
+    for fp in files:
+        try:
+            sz = Path(fp).stat().st_size
+        except Exception:
+            continue
+        if _to_recycle_bin(fp):
+            deleted += 1
+            freed += sz
+        else:
+            errs += 1
+    db.log_event("clean_executed", {"target": target, "deleted": deleted, "freed_mb": freed // 1048576, "errs": errs})
+    return {"ok": True, "phase": "execute", "result": f"已清理 {deleted} 个文件，释放 {freed//1048576}MB（已进回收站，可从回收站找回）"}
+
+
+def _to_recycle_bin(path_str: str) -> bool:
+    """进回收站——不是直接删。双重实现兜底。"""
+    try:
+        import send2trash  # type: ignore
+
+        send2trash.send2trash(path_str)
+        return True
+    except ImportError:
+        pass
+    except Exception:
+        return False
+    try:
+        import Microsoft.VisualBasic  # type: ignore
+        from Microsoft.VisualBasic import FileIO  # type: ignore
+
+        FileIO.FileSystem.DeleteFile(
+            path_str, FileIO.UIOption.OnlyErrorDialogs,
+            FileIO.RecycleOption.SendToRecycleBin,
+        )
+        return True
+    except Exception:
+        return False
+
+
+# ============================================================
+# 注册（模块导入即注册，chat.py import 时生效）
+# ============================================================
+
+register(
+    "play_music", "播放本地曲库的音乐（music/ 文件夹）。用户说放歌/来点音乐/放某首歌时用",
+    {"query": "歌名或关键词，可为空", "action": "play|list|stop，默认play", "shuffle": "随机，true/false"},
+    _tool_play_music,
+)
+register(
+    "tell_story", "让小桌自己写故事讲给用户（长篇幅许可获取）",
+    {"theme": "主题", "audience": "受众，如：3岁孩子", "length": "短|中|长"},
+    _tool_tell_story,
+)
+register(
+    "find_person", "查看摄像头画面里现在有谁、在什么位置（找人）",
+    {"name": "要找的称呼，可空=看在场有谁"},
+    _tool_find_person,
+)
+register(
+    "weather", "查询城市天气（公开接口，无需密钥）",
+    {"city": "城市名，默认泸州"},
+    _tool_weather,
+)
+register(
+    "organize_desktop", "整理桌面/下载目录的文件（按类型归类到「整理」文件夹）。危险操作：必须先 phase=preview 获得token，用户确认后才能 phase=execute",
+    {"phase": "preview|execute", "scope": "desktop|downloads|both", "token": "preview 返回的确认令牌，execute 必填"},
+    _tool_organize, dangerous=True,
+)
+register(
+    "undo_organize", "撤销最近一次文件整理（还原到原位置）",
+    {},
+    _tool_undo_organize, dangerous=False,
+)
+register(
+    "clean_disk", "清理磁盘垃圾（仅限安全授权启用的项目）。危险操作：必须先 preview 获得token，用户确认后才能 execute；删除进回收站",
+    {"phase": "preview|execute", "target": "temp|browser_cache|thumbnails", "token": "preview 返回的确认令牌，execute 必填"},
+    _tool_clean, dangerous=True,
+)

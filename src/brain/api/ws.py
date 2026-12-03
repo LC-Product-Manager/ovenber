@@ -57,6 +57,16 @@ class DeviceHub:
 
 hub = DeviceHub()
 
+_LOOP = None
+
+
+def _loop_ref():
+    """启动时抓取 uvicorn 主循环（工具层同步代码借它发消息用）"""
+    return _LOOP
+
+
+from src.brain.api import routes as _routes  # noqa: E402  仅注册时导入，避免环
+
 # 注册采集订阅：注册中的成员直接从感知端人像流采特征（不占用浏览器摄像头）
 CAPTURE = {
     "identity_id": None,     # 正在采集的成员；None = 无活动订阅
@@ -252,8 +262,14 @@ async def _handle_face_event(device_id: str, data: dict) -> None:
 
 async def device_endpoint(ws: WebSocket):
     """端点：/ws/device?device_id=xxx —— 感知端只发事件+特征，不发原始流"""
+    global _LOOP
+
     device_id = ws.query_params.get("device_id", "unknown")
     await ws.accept()
+    try:
+        _LOOP = _LOOP or asyncio.get_running_loop()
+    except Exception:
+        pass
     hub.register(device_id, ws)
     db.log_event("device_connected", {"device_id": device_id})
     try:

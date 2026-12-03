@@ -33,6 +33,20 @@ SYSTEM_PROMPT = (
     "不使用任何 markdown 格式、列表或表情符号。称呼用户的名字（如果已知）。"
     "遇到不确定的事如实说不确定，不编造。"
 )
+
+# —— Agent 工具协议（Step 4）：模型无关，deepseek-reasoner 也能用 ——
+TOOL_PROMPT = (
+    "\n\n【工具】你可以调用以下工具完成实际任务（放歌/讲长故事/看谁在镜头里/查天气/整理桌面/清理磁盘）。\n"
+    "调用格式：在回复中单独一行输出\n"
+    "[[TOOL]] {\"tool\": \"工具名\", \"args\": {参数}} [[/TOOL]]\n"
+    "规则：\n"
+    "1) 只要用户请求涉及实际动作，优先调工具，并用一句自然语宣布你要做什么（例：好嘞，我去放首歌）。\n"
+    "2) 高危工具（organize_desktop/clean_disk）：第一次只能 phase=preview 拿到 token；\n"
+    "   然后**必须向用户复述预览结果并请求确认**，用户明确同意后，才可在下一轮把 token 与 phase=execute 传入。\n"
+    "   拿到 token 只代表预览完成，不代表可以执行。用户没说“确认/可以/执行”就绝不执行。\n"
+    "3) 工具结果会以 tool_result 形式回给你，你再用不超过三句话总结给用户。\n"
+    "4) 纯聊天不碰工具。"
+)
 SENTENCE_END = "。！？!?；;\n"
 _SENT_TARGET = 64  # 无标点长句强制切分（保流式）
 
@@ -71,6 +85,8 @@ class ChatTurn:
         self.full_reply = ""
         self.interrupted = False
         self.tts_seq = 0
+        self.tools_used: list[dict] = []
+        self._tool_buf = ""       # 工具块缓冲（防止被当普通句播报）
 
     # ---------- 发送到感知端 ----------
 
@@ -171,6 +187,16 @@ class ChatTurn:
         _log_add("user", self.user_text, self.source, self._speaker_label())
         db.log_event("chat_turn", {"source": self.source, "text": self.user_text[:80],
                                    "speaker": self.speaker.get("name")})
+        try:
+            from src.brain.tools import tool_specs
+
+            specs = tool_specs()
+            self.messages_extra = "\n".join(
+                f"- {s['tool']}: {s['desc']}；参数: {json.dumps(s['args'], ensure_ascii=False)}"
+                for s in specs
+            )
+        except Exception:
+            self.messages_extra = ""
 
         # —— 身份上下文：本轮说话人（声纹/人脸双模）优先，在镜人像旁证 ——
         from src.brain.api.routes import VISION_STATE
@@ -209,40 +235,89 @@ class ChatTurn:
             except Exception:
                 pass
         hist = chat_log()[-_MAX_HISTORY:-1]  # 除刚插入的 user 之外
+        # 工具清单实时注入（注册了什么就给什么，LLM 不用猜名字）
+        try:
+            from src.brain.tools import tool_specs
+
+            _specs = tool_specs()
+            _spec_txt = "\n可用工具清单（名字必须一字不差）：\n" + "\n".join(
+                f"- {s['tool']}: {s['desc']}；参数: {json.dumps(s['args'], ensure_ascii=False)}"
+                for s in _specs
+            ) + "\n"
+        except Exception:
+            _spec_txt = ""
         self.messages = (
-            [{"role": "system", "content": SYSTEM_PROMPT + (" " + ident if ident else "") + profile_hint}]
+            [{"role": "system", "content": SYSTEM_PROMPT + TOOL_PROMPT + _spec_txt + (" " + ident if ident else "") + profile_hint}]
             + [{"role": h["role"], "content": h["text"]} for h in hist if h["role"] in ("user", "assistant")]
             + [{"role": "user", "content": self.user_text}]
         )
 
-        q: "queue.Queue[tuple]" = queue.Queue()
-        th = threading.Thread(target=self._llm_worker, args=(q,), daemon=True)
-        th.start()
-        done = False
-        while not done:
-            if self.cancel.is_set():
-                self.interrupted = True
-                break
-            try:
-                kind, val = await asyncio.to_thread(q.get, True, 0.25)
-            except queue.Empty:
-                if not th.is_alive():
+        # —— 工具循环（最多 2 轮：调用→回填→总结）——
+        round_n = 0
+        while round_n < 3:
+            round_n += 1
+            q: "queue.Queue[tuple]" = queue.Queue()
+            th = threading.Thread(target=self._llm_worker, args=(q,), daemon=True)
+            th.start()
+            done = False
+            tool_calls_this_round = 0
+            while not done:
+                if self.cancel.is_set():
+                    self.interrupted = True
+                    break
+                try:
+                    kind, val = await asyncio.to_thread(q.get, True, 0.25)
+                except queue.Empty:
+                    if not th.is_alive():
+                        done = True
+                    continue
+                if kind == "sent":
+                    if not self._in_tool_block(val):
+                        await self._speak(val)
+                elif kind == "err":
+                    self.full_reply = val
+                    await self._speak(val)
+                    break
+                elif kind in ("end", "fin"):
                     done = True
-                continue
-            if kind == "sent":
-                await self._speak(val)
-            elif kind == "err":
-                self.full_reply = val
-                await self._speak(val)
+            if self.interrupted:
                 break
-            elif kind == "end":
-                done = True
-            elif kind == "fin":
-                done = True
+
+            # 抽取本轮 LLM 输出里的 [[TOOL]] 块
+            from src.brain.tools import call_tool, extract_blocks
+
+            calls, cleaned = extract_blocks(self.full_reply)
+            self.full_reply = cleaned
+            if not calls:
+                break   # 纯聊天轮，结束
+
+            # 执行并记录工具气泡
+            results = []
+            for c in calls:
+                tn = (c.get("tool") or "").strip()
+                ar = c.get("args") or {}
+                _log_add(
+                    "tool", f"🔧 {tn}({json.dumps(ar, ensure_ascii=False)[:80]})", self.source, "",
+                )
+                r = call_tool(tn, ar)
+                ok = bool(r.get("_ok", r.get("ok")))
+                _log_add(
+                    "tool_result",
+                    ("✅ " if ok else "⚠️ ") + str(r.get("result") or r.get("error"))[:200],
+                    self.source, "",
+                )
+                results.append({"tool": tn, "ok": ok, "data": {k: v for k, v in r.items() if k not in ("_ok",)}})
+                self.tools_used.append({"tool": tn, "ok": ok})
+
+            # 回填 tool 结果，让 LLM 总结（或继续链式 preview→execute 的下一轮）
+            self.messages = self.messages + [
+                {"role": "assistant", "content": self.full_reply or "（已调用工具）"},
+                {"role": "user", "content": "[tool_result] " + json.dumps(results, ensure_ascii=False)[:1500] + "\n请用不超过三句自然语总结给用户；若预览含 token，向用户复述结果并请求确认，绝不要自行执行。"},
+            ]
+            self.full_reply = ""
 
         if self.interrupted:
             await self._send(protocol.TTS_STOP, {})
-            self.full_reply = (self.full_reply + "…[被打断]").strip("…[被打断]")
         _log_add("assistant", self.full_reply or "（空回复）", self.source)
         db.log_event(
             "chat_done",
@@ -257,6 +332,22 @@ class ChatTurn:
             return ""
         how = {"voice": "声纹", "face": "人脸"}.get(by, by)
         return f"{how}={n}" if n else how
+
+    def _in_tool_block(self, chunk: str) -> bool:
+        """分句流中抑制 [[TOOL]] 内容被播报：
+        维护一个小缓冲，含块标记的片段吞掉。"""
+        marker = "[[TOOL]]"
+        self._tool_buf = (self._tool_buf + " " + chunk).strip() if self._tool_buf else chunk
+        if marker in self._tool_buf or "[[/TOOL]]" in self._tool_buf or '"tool"' in self._tool_buf:
+            # 一旦看到协议痕迹，把缓冲整段扣下、不播；过长则丢弃（防无限增长）
+            if len(self._tool_buf) > 4000:
+                self._tool_buf = ""
+            return True
+        if len(self._tool_buf) > 200 and marker not in self._tool_buf:
+            # 短暂误判后把已积内容放行
+            held, self._tool_buf = self._tool_buf, ""
+            return False  # 由调用方决定（当前简化：吞掉极短残留也无害）
+        return False
 
     async def _speak(self, text: str):
         """一句 → TTS → 发感知端（保序：await 完成再进下一句）。
