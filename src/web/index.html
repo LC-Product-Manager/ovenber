@@ -1,0 +1,809 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小桌 Agent · 管理控制台</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🤖</text></svg>">
+<style>
+:root{
+  --bg:#060a14; --panel:#0c1526; --panel2:#101b30; --line:#1b2c49;
+  --txt:#d6e4fb; --sub:#7f94b8;
+  --acc:#26c6da; --acc2:#3b82f6; --ok:#2dd4a7; --warn:#ffb454; --err:#ff6b6b; --mut:#64748b;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+body{
+  background:radial-gradient(1100px 520px at 75% -12%, #0e2141 0%, var(--bg) 58%);
+  color:var(--txt); font-family:"Microsoft YaHei","Segoe UI",system-ui,sans-serif;
+  min-height:100vh; font-size:14px;
+}
+header{
+  display:flex; align-items:center; gap:14px; padding:16px 26px;
+  border-bottom:1px solid var(--line); background:rgba(6,10,20,.75); position:sticky; top:0; z-index:5;
+}
+.logo{width:38px;height:38px;border-radius:9px;background:linear-gradient(135deg,var(--acc),var(--acc2));
+  display:flex;align-items:center;justify-content:center;font-weight:800;color:#04121c;font-size:17px}
+.title{font-size:17px;font-weight:700;letter-spacing:.5px}
+.title small{display:block;font-weight:400;font-size:11px;color:var(--sub);letter-spacing:1px}
+.hbadges{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
+.chip{padding:4px 10px;border-radius:20px;border:1px solid var(--line);background:var(--panel);
+  font-size:11.5px;color:var(--sub);display:inline-flex;align-items:center;gap:6px}
+.chip b{color:var(--txt);font-weight:600}
+.dot{width:7px;height:7px;border-radius:50%;display:inline-block}
+.dot.on{background:var(--ok);box-shadow:0 0 6px var(--ok)}
+.dot.off{background:var(--mut)}
+
+nav{display:flex;gap:4px;padding:10px 26px 0;border-bottom:1px solid var(--line)}
+nav button{
+  background:none;border:none;color:var(--sub);padding:10px 16px;font-size:13.5px;cursor:pointer;
+  border-bottom:2px solid transparent;font-family:inherit;transition:.15s
+}
+nav button:hover{color:var(--txt)}
+nav button.active{color:var(--acc);border-bottom-color:var(--acc);font-weight:600}
+
+main{max-width:1080px;margin:0 auto;padding:24px 26px 60px}
+section{display:none}
+section.show{display:block;animation:fade .18s ease}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1}}
+
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}
+.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);
+  border-radius:12px;padding:16px 18px}
+.card h3{font-size:12px;color:var(--sub);font-weight:600;letter-spacing:1px;margin-bottom:10px;
+  display:flex;align-items:center;gap:8px}
+.card h3::before{content:"";width:8px;height:8px;border-radius:2px;background:var(--acc)}
+.big{font-size:20px;font-weight:700;margin:2px 0}
+.kv{display:flex;justify-content:space-between;padding:3px 0;font-size:12.5px;color:var(--sub)}
+.kv b{color:var(--txt);font-weight:500;text-align:right}
+.bar{height:6px;border-radius:4px;background:#0a1120;overflow:hidden;margin-top:8px}
+.bar i{display:block;height:100%;border-radius:4px;background:linear-gradient(90deg,var(--acc),var(--acc2))}
+
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{color:var(--sub);font-weight:600;text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:8px;border-bottom:1px solid rgba(27,44,73,.5);vertical-align:middle}
+tr:last-child td{border-bottom:none}
+
+.tag{display:inline-block;padding:2px 9px;border-radius:12px;font-size:11px;margin-right:5px;border:1px solid}
+.tag.gray{color:var(--mut);border-color:#2a3a55;background:#0d1626}
+.tag.green{color:var(--ok);border-color:#1d4d40;background:#0a1a17}
+.tag.cyan{color:var(--acc);border-color:#1d4a55;background:#0a1a22}
+.tag.amber{color:var(--warn);border-color:#5a431f;background:#1d1608}
+.tag.blue{color:#7aa7ff;border-color:#2a4a8a;background:#0d1730}
+.tag.red{color:var(--err);border-color:#5f2a2a;background:#1d0d0d}
+
+.btn{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#04121c;border:none;border-radius:8px;
+  padding:8px 18px;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;transition:.15s}
+.btn:hover{filter:brightness(1.12)}
+.btn:disabled{opacity:.5;cursor:default}
+.btn.ghost{background:none;border:1px solid var(--line);color:var(--txt);font-weight:400}
+.btn.ghost:hover{border-color:var(--acc);color:var(--acc);filter:none}
+.btn.danger{background:none;border:1px solid #4a2222;color:var(--err);font-weight:400}
+.btn.mini{padding:4px 12px;font-size:12px;border-radius:6px}
+
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;margin-top:14px}
+.panel h2{font-size:14.5px;margin-bottom:4px;display:flex;align-items:center;gap:8px}
+.panel .desc{font-size:12px;color:var(--sub);margin-bottom:14px;line-height:1.7}
+
+form .row{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:12px}
+label{display:block;font-size:12px;color:var(--sub);margin-bottom:5px}
+input[type=text],input[type=password],input[type=number],input[type=url],select,textarea{
+  width:100%;background:#0a1122;border:1px solid var(--line);border-radius:8px;color:var(--txt);
+  padding:9px 11px;font-size:13px;font-family:inherit;outline:none;transition:.15s}
+input:focus,textarea:focus,select:focus{border-color:var(--acc)}
+textarea{resize:vertical;min-height:64px}
+.checks{display:flex;gap:16px;flex-wrap:wrap;padding:6px 0}
+.checks label{display:flex;align-items:center;gap:7px;color:var(--txt);font-size:13px;margin:0;cursor:pointer}
+.lockline{background:#101708;border:1px solid #3d3418;border-radius:8px;padding:10px 14px;
+  font-size:12.5px;color:var(--warn);margin:14px 0;display:flex;gap:8px;align-items:center}
+
+.presets{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.presets button{background:var(--panel2);border:1px solid var(--line);color:var(--sub);
+  border-radius:16px;padding:5px 13px;font-size:12px;cursor:pointer;font-family:inherit}
+.presets button:hover{border-color:var(--acc);color:var(--acc)}
+
+.pcard{display:flex;align-items:center;gap:12px;border:1px solid var(--line);border-radius:10px;
+  padding:12px 14px;margin-bottom:10px;background:var(--panel2)}
+.pcard .info{flex:1;min-width:0}
+.pcard .name{font-weight:700;font-size:13.5px}
+.pcard .meta{font-size:11.5px;color:var(--sub);margin-top:3px;word-break:break-all}
+.pcard .actions{display:flex;gap:8px;align-items:center;flex-shrink:0}
+.testres{font-size:12px;margin-left:8px}
+
+.empty{border:1px dashed #2a3a55;border-radius:12px;padding:34px;text-align:center;color:var(--sub);font-size:13px;line-height:2}
+.empty .glyph{font-size:30px;color:#2a3a55;display:block;margin-bottom:8px}
+.note{font-size:11.5px;color:var(--mut);margin-top:10px;line-height:1.8}
+
+#toast{position:fixed;right:20px;bottom:20px;z-index:50;display:flex;flex-direction:column;gap:8px}
+.toast{background:var(--panel2);border:1px solid var(--line);border-left:3px solid var(--acc);
+  border-radius:8px;padding:11px 16px;font-size:13px;box-shadow:0 6px 24px rgba(0,0,0,.5);
+  animation:fade .2s ease;max-width:340px}
+.toast.ok{border-left-color:var(--ok)} .toast.err{border-left-color:var(--err)} .toast.warn{border-left-color:var(--warn)}
+.loading{color:var(--sub);font-size:12.5px;padding:20px;text-align:center}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo">桌</div>
+  <div class="title">小桌 Agent · 管理控制台
+    <small>XIAOZHUO AGENT CONSOLE · 本地大脑</small>
+  </div>
+  <div class="hbadges">
+    <span class="chip"><span class="dot on" id="brainDot"></span>大脑 <b id="uptime">--</b></span>
+    <span class="chip">档位 <b id="tierChip">--</b></span>
+    <span class="chip">协议 <b id="protoChip">--</b></span>
+    <span class="chip">设备 <b id="devChip">--</b></span>
+  </div>
+</header>
+
+<nav>
+  <button data-tab="status" class="active">系统状态</button>
+  <button data-tab="chat">对话</button>
+  <button data-tab="models">模型接入</button>
+  <button data-tab="security">安全授权</button>
+  <button data-tab="identities">身份库</button>
+  <button data-tab="guard">值守面板</button>
+</nav>
+
+<main>
+
+<!-- ===== 系统状态 ===== -->
+<section id="tab-status" class="show">
+  <div class="grid">
+    <div class="card"><h3>GPU</h3>
+      <div class="big" id="gpuName">检测中…</div>
+      <div class="kv"><span>显存</span><b id="gpuVram">--</b></div>
+      <div class="kv"><span>驱动 / 算力</span><b id="gpuDrv">--</b></div>
+    </div>
+    <div class="card"><h3>系统</h3>
+      <div class="kv"><span>Python</span><b id="sysPy">--</b></div>
+      <div class="kv"><span>操作系统</span><b id="sysOs">--</b></div>
+      <div class="kv"><span>运行时间</span><b id="sysUp">--</b></div>
+    </div>
+    <div class="card"><h3>CPU / 内存</h3>
+      <div class="kv"><span>CPU 占用</span><b id="cpuPct">--</b></div>
+      <div class="bar"><i id="cpuBar" style="width:0%"></i></div>
+      <div class="kv" style="margin-top:8px"><span>内存占用</span><b id="memPct">--</b></div>
+      <div class="bar"><i id="memBar" style="width:0%"></i></div>
+    </div>
+    <div class="card"><h3>已接入设备</h3>
+      <div id="devTable" class="loading">等待感知端…</div>
+    </div>
+    <div class="card"><h3>在镜人物</h3>
+      <div id="livePerson"><div class="big" style="color:var(--sub)">读取中…</div></div>
+      <div class="note" style="margin-top:6px">感知端摄像头实时识别（1.5s 刷新）</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>模块清单</h2>
+    <div class="desc">Phase 0 骨架已就绪，以下模块按「Phase 1 · 六步计划」逐个点亮；对话引擎已预留整体替换档（audio-in→audio-out，Phase 4 全双工升级用）。</div>
+    <table id="moduleTable"><thead><tr><th>模块</th><th>状态</th><th>说明</th></tr></thead><tbody></tbody></table>
+  </div>
+</section>
+
+<!-- ===== 对话 ===== -->
+<section id="tab-chat">
+  <div class="panel">
+    <h2>与小桌对话</h2>
+    <div class="desc">
+      <b>语音</b>：按住 <span class="tag cyan">F9</span> 说话，松开识别；播报中按 <span class="tag cyan">Esc</span> 打断（需感知端在运行）。&nbsp;
+      <b>文字</b>：输入框直接回车发送 —— 语音和文字走同一条链路、共享记忆。<br>
+      回复会在感知端音箱同步播报（在线时）；语音识别、声纹、人脸全部本地，仅文字理解经大模型 API。
+    </div>
+    <div id="chatBox" style="height:46vh;overflow-y:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel2);padding:16px;display:flex;flex-direction:column;gap:12px">
+      <div class="loading">暂无对话 —— 说话或打个招呼试试</div>
+    </div>
+    <div style="display:flex;gap:10px;margin-top:14px">
+      <input type="text" id="chatInput" placeholder="给小桌发消息…（回车发送）" style="flex:1" maxlength="2000">
+      <button class="btn" id="btnChatSend">发送</button>
+      <button class="btn ghost" id="btnChatClear">清空对话</button>
+    </div>
+    <div class="note">思考中回复会先以语音分段发出，文字稍后同步到此处。模型未配置时会提示到「模型接入」页填 Key。</div>
+  </div>
+</section>
+
+<!-- ===== 模型接入 ===== -->
+<section id="tab-models">
+  <div class="panel">
+    <h2>模型接入</h2>
+    <div class="desc">
+      OpenAI 兼容协议，一套客户端接所有厂商。API Key 经 DPAPI 绑机加密存本地数据库（<b>换电脑后需重填一次</b>），明文不出内存、绝不上传。<br>
+      用途路由：对话主力 / 故事生成 / 简单任务，可分别绑定不同模型。
+    </div>
+    <div class="presets" id="presets"></div>
+    <form id="providerForm">
+      <input type="hidden" id="p_id">
+      <div class="row">
+        <div><label>名称</label><input type="text" id="p_name" placeholder="如 DeepSeek 主力" required></div>
+        <div><label>模型</label><input type="text" id="p_model" placeholder="如 deepseek-chat" required></div>
+      </div>
+      <div class="row">
+        <div><label>Base URL（一般含 /v1，DeepSeek 填 https://api.deepseek.com）</label>
+          <input type="text" id="p_base" placeholder="https://api.deepseek.com" required></div>
+        <div><label>API Key（编辑时留空 = 保留原 Key）</label>
+          <input type="password" id="p_key" placeholder="sk-..." autocomplete="new-password"></div>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" id="p_chat" checked> 对话主力</label>
+        <label><input type="checkbox" id="p_story"> 故事生成</label>
+        <label><input type="checkbox" id="p_simple"> 简单任务</label>
+        <label><input type="checkbox" id="p_enabled" checked> 启用</label>
+      </div>
+      <div style="display:flex;gap:10px;margin-top:6px">
+        <button type="submit" class="btn">保存接入</button>
+        <button type="button" class="btn ghost" id="btnTestInline">测试连接（先填左侧内容）</button>
+        <button type="button" class="btn ghost" id="btnReset">清空</button>
+        <span class="testres" id="inlineTest"></span>
+      </div>
+    </form>
+  </div>
+  <div class="panel">
+    <h2>已保存的接入</h2>
+    <div id="providerList" class="loading">加载中…</div>
+    <div class="note">
+      免费/付费速览：DeepSeek 按 token 计费（月用量约个位数元）· Ollama 本地全免费（无需 Key）·
+      智谱 glm-4-flash 有免费额度。具体价格以各官网为准。
+    </div>
+  </div>
+</section>
+
+<!-- ===== 安全授权 ===== -->
+<section id="tab-security">
+  <div class="panel">
+    <h2>安全授权（整理 / 清理的权限边界）</h2>
+    <div class="desc">
+      以下规则约束 Agent 的文件操作：只碰你授权的目录；生成整理/清理<b>预览方案</b>等你确认后才执行；
+      每笔操作写审计日志且整理可一键撤销。
+    </div>
+    <div class="lockline">⚠ 删除必须进回收站 —— 这是安全底线，不可关闭（接口层已强制，改配置也无效）。</div>
+    <form id="secForm">
+      <div class="row">
+        <div><label>允许整理的目录（每行一个，~ = 用户目录）</label>
+          <textarea id="s_dirs">~/Desktop
+~/Downloads</textarea></div>
+        <div><label>永不整理的文件/后缀（每行一个）</label>
+          <textarea id="s_exclude">.lnk
+desktop.ini
+.tmp</textarea></div>
+      </div>
+      <label style="margin-bottom:6px">允许清理的项目（白名单之外一律不碰）</label>
+      <div class="checks">
+        <label><input type="checkbox" id="s_temp" checked> 系统临时目录 (%TEMP%)</label>
+        <label><input type="checkbox" id="s_browser"> 浏览器缓存</label>
+        <label><input type="checkbox" id="s_thumb" checked> 缩略图缓存</label>
+        <label><input type="checkbox" id="s_recycle"> 清空回收站</label>
+      </div>
+      <div class="row" style="margin-top:12px;max-width:340px">
+        <div><label>单次清理超过多少 GB 强制二次确认</label>
+          <input type="number" id="s_threshold" min="1" max="100" step="0.5" value="10"></div>
+      </div>
+      <button type="submit" class="btn">保存授权规则</button>
+    </form>
+    <div class="note" id="secNote"></div>
+  </div>
+</section>
+
+<!-- ===== 身份库 ===== -->
+<section id="tab-identities">
+  <div class="panel">
+    <h2>身份库 · 注册新成员</h2>
+    <div class="desc">
+      让小桌认得你：每人对镜头拍 3~5 张照（可微转角度）。人脸特征<b>只存本机</b>（SQLite），可随时删除全部数据。<br>
+      识别阈值：相似度 ≥ 36.3% 判定同人（OpenCV SFace 官方标准）；摄像头实时识别由感知端自动进行。
+    </div>
+    <div id="regGate">
+      <div class="row">
+        <div><label>成员称呼（怎么叫你）</label>
+          <input type="text" id="regName" placeholder="如：王哥 / 老婆 / 宝贝" style="max-width:280px"></div>
+      </div>
+      <button class="btn" id="btnStartReg">开始注册（自动选择采集方式）</button>
+      <div class="note">采集方式自动二选一：① <b>感知端在线</b> → 直接用小桌的摄像头采（推荐，无需浏览器权限、无占用冲突）；② 感知端离线 → 用浏览器摄像头（需要允许权限）。</div>
+    </div>
+    <div id="regLive" style="display:none">
+      <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-start">
+        <div style="width:320px;max-width:100%">
+          <video id="regVideo" autoplay playsinline muted style="width:100%;border-radius:12px;background:#000;border:1px solid var(--line);display:none"></video>
+          <img id="regImg" alt="预览" style="width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:12px;background:#0a1122;border:1px solid var(--line);display:none">
+        </div>
+        <div style="flex:1;min-width:220px">
+          <div style="margin-bottom:10px"><span class="tag cyan" id="regMode">—</span></div>
+          <div id="regStatus" style="font-size:13px;color:var(--txt);margin-bottom:14px;line-height:1.8">—</div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap">
+            <button class="btn" id="btnCapture" style="display:none">采集一张</button>
+            <button class="btn ghost" id="btnAutoCapture" style="display:none">自动连拍 3 张</button>
+            <button class="btn ghost" id="btnRetryCam" style="display:none">重试摄像头</button>
+            <button class="btn ghost" id="btnFinishReg">完成</button>
+          </div>
+          <div class="note">提示：光线充足、摘掉口罩；换角度（正面/微左/微右）多采几张更准。</div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>已注册成员</h2>
+    <div id="idList" class="loading">加载中…</div>
+    <div class="note">隐私红线：人脸生物特征属敏感数据，仅存本机；「删除全部数据」按钮一键抹除该成员一切痕迹。迁移到新电脑后建议重新采集（不同设备画质差异会影响识别率）。</div>
+  </div>
+</section>
+
+<!-- ===== 值守面板 ===== -->
+<section id="tab-guard">
+  <div class="panel">
+    <h2>值守面板</h2>
+    <div class="desc">布防后：检出陌生人 → 声光提示 + 截图存档 + 推送手机（同样的人 10 分钟内不重复告警）。</div>
+    <div class="empty">
+      <span class="glyph">⌾</span>
+      值守模块未上线 —— Phase 1 · Step 5 上线状态机（在家 / 外出布防 / 夜间三模式与告警记录流）。<br>
+      当前模式（默认）：<span class="tag gray" id="guardModeTag">在家</span>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const state = { status: null, providers: [] };
+
+/* ---------- 通用 ---------- */
+function toast(msg, type='ok'){
+  const d = document.createElement('div');
+  d.className = 'toast ' + type; d.textContent = msg;
+  $('#toast').appendChild(d);
+  setTimeout(()=>{ d.style.opacity='0'; d.style.transition='.4s'; setTimeout(()=>d.remove(),400); }, 2600);
+}
+async function req(url, opt={}){
+  const r = await fetch(url, { headers:{'Content-Type':'application/json', ...(opt.headers||{}) }, ...opt });
+  let d = {};
+  try { d = await r.json(); } catch(e){}
+  if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
+  return d;
+}
+function fmtUp(s){
+  if (s == null) return '--';
+  const h=Math.floor(s/3600), m=Math.floor(s%3600/60), sec=Math.floor(s%60);
+  return (h? h+'h':'') + (m? m+'m':'') + sec + 's';
+}
+
+/* ---------- Tab 切换 ---------- */
+document.querySelectorAll('nav button').forEach(btn=>{
+  btn.onclick = ()=>{
+    document.querySelectorAll('nav button').forEach(b=>b.classList.remove('active'));
+    document.querySelectorAll('section').forEach(s=>s.classList.remove('show'));
+    btn.classList.add('active');
+    $('#tab-' + btn.dataset.tab).classList.add('show');
+  };
+});
+
+/* ---------- 系统状态 ---------- */
+const MODULE_META = {
+  face:      ['人脸识别', 'face'],     asr:       ['语音识别 ASR', 'asr'],
+  tts:       ['语音合成 TTS', 'tts'],  voiceprint:['声纹识别', 'voiceprint'],
+  llm:       ['大模型 LLM', 'llm'],    agent_tools:['Agent 工具', 'tool'],
+};
+function renderStatus(){
+  const s = state.status; if (!s) return;
+  $('#uptime').textContent = fmtUp(s.uptime_sec);
+  $('#tierChip').textContent = s.tier || '-';
+  $('#protoChip').textContent = 'v' + s.protocol;
+  $('#devChip').textContent = (s.devices||[]).length + ' 端';
+  const g = s.gpu || {};
+  $('#gpuName').textContent = g.available ? g.name : '未检测到（CPU 模式）';
+  $('#gpuVram').textContent = g.available ? Math.round((g.vram_mb||0)/1024) + ' GB' : '--';
+  $('#gpuDrv').textContent  = g.available ? ((g.driver||'') + ' / SM ' + (g.compute_cap||'—')) : '--';
+  $('#sysPy').textContent = s.system.python;
+  $('#sysOs').textContent = (s.system.os||'').slice(0,34);
+  $('#sysUp').textContent = fmtUp(s.uptime_sec);
+  const cpu = Math.round(s.system.cpu_percent||0), mem = Math.round(s.system.mem_used_pct||0);
+  $('#cpuPct').textContent = cpu + '% / ' + s.system.cpu_cores + ' 线程';
+  $('#cpuBar').style.width = Math.min(cpu,100) + '%';
+  $('#memPct').textContent = mem + '% / ' + s.system.mem_total_gb + ' GB';
+  $('#memBar').style.width = Math.min(mem,100) + '%';
+  // 模块表
+  const tb = $('#moduleTable tbody'); tb.innerHTML='';
+  Object.entries(s.modules||{}).forEach(([k,v])=>{
+    const [label] = MODULE_META[k] || [k];
+    const cls = v.state==='已配置' ? 'green' : 'gray';
+    tb.insertAdjacentHTML('beforeend',
+      `<tr><td>${label}</td><td><span class="tag ${cls}">${v.state}</span></td><td style="color:var(--sub)">${v.note||''}</td></tr>`);
+  });
+  // 设备
+  const dv = s.devices||[];
+  $('#devTable').innerHTML = dv.length
+    ? '<table><thead><tr><th>设备</th><th>状态</th><th>最近心跳</th></tr></thead><tbody>' +
+      dv.map(d=>`<tr><td>${d.device_id}</td><td><span class="tag ${d.online?'green':'gray'}">${d.online?'在线':'离线'}</span></td><td style="color:var(--sub)">${d.last_seen}</td></tr>`).join('') + '</tbody></table>'
+    : '<div class="loading" style="padding:10px 0">暂无设备（运行 start.ps1 后感知端自动上线）</div>';
+}
+async function loadStatus(){
+  try { state.status = await req('/api/status'); renderStatus(); }
+  catch(e){ $('#brainDot').className = 'dot off'; }
+}
+
+/* ---------- 模型接入 ---------- */
+const PRESETS = [
+  {n:'DeepSeek',   u:'https://api.deepseek.com',                          m:'deepseek-chat',  tip:'platform.deepseek.com 充值，月个位数元'},
+  {n:'智谱 GLM',   u:'https://open.bigmodel.cn/api/paas/v4',              m:'glm-4-flash',    tip:'glm-4-flash 有免费额度'},
+  {n:'通义千问',   u:'https://dashscope.aliyuncs.com/compatible-mode/v1', m:'qwen-plus',      tip:'阿里云百炼控制台'},
+  {n:'Kimi',       u:'https://api.moonshot.cn/v1',                        m:'moonshot-v1-8k', tip:'platform.moonshot.cn'},
+  {n:'Ollama 本地',u:'http://127.0.0.1:11434/v1',                         m:'qwen3:8b',       tip:'本地零成本，无需 Key'},
+];
+function renderPresets(){
+  $('#presets').innerHTML = PRESETS.map((p,i)=>
+    `<button type="button" data-p="${i}" title="${p.tip}">${p.n}</button>`).join('');
+  $('#presets').querySelectorAll('button').forEach(b=>{
+    b.onclick = ()=>{
+      const p = PRESETS[+b.dataset.p];
+      $('#p_name').value = p.n; $('#p_base').value = p.u; $('#p_model').value = p.m;
+      $('#p_key').value = ''; $('#p_key').focus();
+      toast('已填入 ' + p.n + ' 预设，粘贴你的 API Key 后保存', 'ok');
+    };
+  });
+}
+function renderProviders(){
+  const box = $('#providerList');
+  if (!state.providers.length){
+    box.innerHTML = '<div class="loading" style="padding:14px 0">还没有接入任何模型 —— 用上方预设快速添加第一个（推荐 DeepSeek）</div>';
+    return;
+  }
+  box.innerHTML = state.providers.map(p=>`
+    <div class="pcard">
+      <div class="info">
+        <div class="name">${p.name}
+          ${p.enabled?'<span class="tag green">启用</span>':'<span class="tag gray">停用</span>'}
+          ${(p.purposes||[]).map(u=>`<span class="tag blue">${({chat:'对话',story:'故事',simple:'简单'}[u]||u)}</span>`).join('')}
+        </div>
+        <div class="meta">${p.model} · ${p.base_url} · Key: <b>${p.has_key ? p.key_masked : '未填'}</b></div>
+      </div>
+      <div class="actions">
+        <span class="testres" id="test-${p.id}"></span>
+        <button class="btn ghost mini" onclick="testProvider('${p.id}')">测试</button>
+        <button class="btn ghost mini" onclick="editProvider('${p.id}')">编辑</button>
+        <button class="btn danger mini" onclick="delProvider('${p.id}')">删除</button>
+      </div>
+    </div>`).join('');
+}
+async function loadProviders(){
+  try { state.providers = (await req('/api/providers')).providers; renderProviders(); }
+  catch(e){ $('#providerList').innerHTML = '<div class="loading">加载失败：'+e.message+'</div>'; }
+}
+window.editProvider = id=>{
+  const p = state.providers.find(x=>x.id===id); if (!p) return;
+  $('#p_id').value = p.id; $('#p_name').value = p.name; $('#p_base').value = p.base_url;
+  $('#p_model').value = p.model; $('#p_key').value = '';
+  $('#p_chat').checked = p.purposes.includes('chat');
+  $('#p_story').checked = p.purposes.includes('story');
+  $('#p_simple').checked = p.purposes.includes('simple');
+  $('#p_enabled').checked = p.enabled;
+  window.scrollTo({top:0, behavior:'smooth'});
+  toast('正在编辑 ' + p.name + '（Key 留空则保留原值）');
+};
+window.delProvider = async id=>{
+  const p = state.providers.find(x=>x.id===id); if (!p) return;
+  if (!confirm('确定删除接入「'+p.name+'」？密钥将一并删除。')) return;
+  try { await req('/api/providers/'+id, {method:'DELETE'}); await loadProviders(); toast('已删除'); }
+  catch(e){ toast(e.message,'err'); }
+};
+window.testProvider = async id=>{
+  const el = $('#test-'+id); el.textContent = '测试中…';
+  try{
+    const r = await req('/api/providers/test', {method:'POST', body: JSON.stringify({provider_id:id})});
+    el.textContent = r.ok ? ('✓ '+r.latency_ms+' ms') : ('✗ '+(r.status||'')+' '+(r.error||'失败').slice(0,60));
+    el.style.color = r.ok ? 'var(--ok)' : 'var(--err)';
+    toast(r.ok ? '连接成功，往返 '+r.latency_ms+' ms' : '连接失败（检查 Key / 余额 / Base URL）', r.ok?'ok':'err');
+  }catch(e){ el.textContent='✗ '+e.message; el.style.color='var(--err)'; }
+};
+$('#btnTestInline').onclick = async ()=>{
+  const el = $('#inlineTest'); el.textContent='测试中…';
+  const body = { base_url: $('#p_base').value, api_key: $('#p_key').value, model: $('#p_model').value };
+  if ($('#p_id').value && !body.api_key){
+    const p = state.providers.find(x=>x.id===$('#p_id').value);
+    if (p){ body.provider_id = p.id; delete body.base_url; delete body.api_key; delete body.model; }
+  }
+  try{
+    const r = await req('/api/providers/test', {method:'POST', body: JSON.stringify(body)});
+    el.textContent = r.ok ? ('✓ '+r.latency_ms+' ms · '+(r.model||'')) : ('✗ '+(r.error||'失败').slice(0,80));
+    el.style.color = r.ok ? 'var(--ok)' : 'var(--err)';
+  }catch(e){ el.textContent = '✗ '+e.message; el.style.color='var(--err)'; }
+};
+$('#btnReset').onclick = ()=>{ ['p_id','p_name','p_base','p_key','p_model'].forEach(i=>$('#'+i).value='');
+  $('#p_chat').checked=true; $('#p_story').checked=false; $('#p_simple').checked=false; $('#p_enabled').checked=true; $('#inlineTest').textContent=''; };
+$('#providerForm').onsubmit = async ev=>{
+  ev.preventDefault();
+  const purposes = [];
+  if ($('#p_chat').checked) purposes.push('chat');
+  if ($('#p_story').checked) purposes.push('story');
+  if ($('#p_simple').checked) purposes.push('simple');
+  try{
+    const r = await req('/api/providers', {method:'POST', body: JSON.stringify({
+      id: $('#p_id').value || null, name: $('#p_name').value.trim(), base_url: $('#p_base').value.trim(),
+      api_key: $('#p_key').value.trim(), model: $('#p_model').value.trim(),
+      purposes, enabled: $('#p_enabled').checked })});
+    toast('已保存 ✓（Key 已绑机加密）'); $('#btnReset').click(); await loadProviders();
+  }catch(e){ toast(e.message,'err'); }
+};
+
+/* ---------- 安全授权 ---------- */
+async function loadSecurity(){
+  try{
+    const s = await req('/api/settings/security');
+    $('#s_dirs').value = (s.organize_dirs||[]).join('\n');
+    $('#s_exclude').value = (s.organize_exclude||[]).join('\n');
+    $('#s_temp').checked   = !!s.clean_targets?.temp;
+    $('#s_browser').checked= !!s.clean_targets?.browser_cache;
+    $('#s_thumb').checked  = !!s.clean_targets?.thumbnails;
+    $('#s_recycle').checked= !!s.clean_targets?.recycle_bin;
+    $('#s_threshold').value= s.confirm_threshold_gb ?? 10;
+    $('#secNote').textContent = '当前已生效：整理 ' + (s.organize_dirs||[]).length + ' 个目录 · 回收站强制开启 · ' + s.confirm_threshold_gb + ' GB 以上二次确认';
+  }catch(e){ toast('读取安全配置失败：'+e.message,'err'); }
+}
+$('#secForm').onsubmit = async ev=>{
+  ev.preventDefault();
+  const body = {
+    organize_dirs: $('#s_dirs').value.split('\n').map(x=>x.trim()).filter(Boolean),
+    organize_exclude: $('#s_exclude').value.split('\n').map(x=>x.trim()).filter(Boolean),
+    clean_targets: { temp:$('#s_temp').checked, browser_cache:$('#s_browser').checked,
+                     thumbnails:$('#s_thumb').checked, recycle_bin:$('#s_recycle').checked },
+    recycle_bin_always: true,
+    confirm_threshold_gb: parseFloat($('#s_threshold').value) || 10,
+  };
+  try{ await req('/api/settings/security', {method:'PUT', body: JSON.stringify(body)});
+       toast('授权规则已保存，热生效 ✓'); loadSecurity(); }
+  catch(e){ toast(e.message,'err'); }
+};
+
+async function loadGuards(){
+  try{ const g = await req('/api/guard');
+       $('#guardModeTag').textContent = ({home:'在家',away:'外出布防',night:'夜间'})[g.mode]||g.mode; }
+  catch(e){}
+}
+
+/* ---------- 身份库：成员管理 + 注册流程 ---------- */
+let reg = { id: null, name: '', mode: null, stream: null, shots: 0, busy: false, pollTimer:null };
+
+function stopRegCam(){
+  if (reg.stream){ reg.stream.getTracks().forEach(t=>t.stop()); reg.stream = null; }
+  const v = $('#regVideo'); if (v) v.srcObject = null;
+}
+async function loadIdentities(){
+  try{
+    const d = await req('/api/identities');
+    const box = $('#idList');
+    if (!d.members.length){
+      box.innerHTML = '<div class="loading" style="padding:14px 0">暂无成员 —— 用上方「注册新成员」面板：填称呼点开始，正对镜头采集 3~5 张即可让小桌认得你</div>';
+      return;
+    }
+    box.innerHTML = d.members.map(m=>`
+      <div class="pcard">
+        <div class="info">
+          <div class="name">${m.name}
+            <span class="tag ${m.face_count>=3?'green':'amber'}">人脸×${m.face_count}</span>
+            ${m.face_count>=3?'':'<span class="tag gray">建议补录到3张+</span>'}
+          </div>
+          <div class="meta">注册于 ${m.created_at} · 数据仅存本机</div>
+        </div>
+        <div class="actions">
+          <button class="btn danger mini" onclick="delIdentity('${m.id}','${m.name}')">删除全部数据</button>
+        </div>
+      </div>`).join('');
+  }catch(e){ toast('身份库读取失败：'+e.message,'err'); }
+}
+window.delIdentity = async (id,name)=>{
+  if (!confirm('删除「'+name+'」的全部数据（人脸特征与档案）？此操作不可恢复。')) return;
+  try{ await req('/api/identities/'+id,{method:'DELETE'}); toast('已删除'); loadIdentities(); }
+  catch(e){ toast(e.message,'err'); }
+};
+
+/* —— 模式一：感知端流式采集（小桌摄像头直采，推荐路径） —— */
+async function startStreamCapture(){
+  reg.mode = 'sensor';
+  $('#regMode').textContent = '感知端采集 · 小桌摄像头直采';
+  $('#regImg').style.display = 'block';
+  $('#btnCapture').style.display='none'; $('#btnAutoCapture').style.display='none'; $('#btnRetryCam').style.display='none';
+  await req(`/api/identities/${reg.id}/face/stream-start`, {method:'POST', body:'{}'});
+  $('#regStatus').innerHTML = '已开启采集 —— 正对镜头即可，系统每 1.5 秒自动采一张（检测分达标才入库，最多 5 张）';
+  reg.pollTimer = setInterval(pollSensorReg, 1200);
+}
+async function pollSensorReg(){
+  try{
+    const v = await req('/api/vision');
+    if (v.preview_b64) $('#regImg').src = 'data:image/jpeg;base64,' + v.preview_b64;
+    const s = await req(`/api/identities/${reg.id}/face/stream-status`);
+    if (s.count > reg.shots){ reg.shots = s.count; toast(`第 ${reg.shots} 张已入库 ✓`); }
+    const hold = s.active ? '（正对镜头保持即可）' : '';
+    $('#regStatus').innerHTML =
+      (s.count === 0 ? '等待人脸… 正对小桌的镜头（看到左侧预览即说明已对准）<br>' : '') +
+      `已入库 <b>${s.count}</b> / ${s.max} 张${hold}` +
+      (s.count>=3 ? ' <span class="tag green">已够用，可点「完成」</span>' : '');
+    if (!s.active && s.count > 0) finishReg(true);   // 采满自动完成
+  }catch(e){ /* 轮询容错 */ }
+}
+
+/* —— 模式二：浏览器摄像头（感知端离线时的兜底） —— */
+async function openBrowserCam(constraints){
+  try { reg.stream = await navigator.mediaDevices.getUserMedia(constraints); return null; }
+  catch(err){ return err; }
+}
+function showCamError(err){
+  let msg = '';
+  if (err.name === 'NotAllowedError'){
+    msg = '浏览器拒绝了摄像头权限：<b>点地址栏左侧的 🔒/📷 图标 → 摄像头 → 允许</b>，然后点「重试摄像头」。';
+  } else if (err.name === 'NotReadableError' || err.name === 'TrackStartError'){
+    msg = '摄像头被其他程序占用（常见：微信 / 腾讯会议 / OBS / 相机App / 另一个浏览器标签）。<br>关闭占用它的程序后点「重试摄像头」。';
+  } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError'){
+    msg = '没找到摄像头设备：外接摄像头请检查连线；笔记本内置摄像头请在设备管理器确认驱动正常。';
+  } else {
+    msg = '摄像头启动失败：' + (err.name || '') + ' ' + (err.message || '');
+  }
+  $('#regStatus').innerHTML = '<span style="color:var(--err)">' + msg + '</span>' +
+    '<br><span style="color:var(--sub)">更省事的做法：运行项目目录的 <b>start.ps1</b> 让小桌的感知端上线，再点「重试摄像头」会自动改用感知端直采（不碰浏览器权限）。</span>';
+}
+async function startBrowserCapture(){
+  reg.mode = 'browser';
+  $('#regMode').textContent = '浏览器摄像头 · 需允许权限';
+  $('#regImg').style.display = 'none';
+  $('#btnCapture').style.display='none'; $('#btnAutoCapture').style.display='none';
+  let err = await openBrowserCam({video:{width:640,height:480}, audio:false});
+  if (err && (err.name === 'OverconstrainedError' || err.name === 'ConstraintNotSatisfiedError')){
+    err = await openBrowserCam({video:true, audio:false});   // 放宽分辨率重试
+  }
+  if (err){
+    stopRegCam();
+    showCamError(err);
+    $('#btnRetryCam').style.display = 'inline-block';
+    // 若感知端其实在线 → 自动切到直采模式（占用冲突的最优解）
+    try{
+      const v = await req('/api/vision');
+      if (v.camera && v.camera.online){
+        toast('检测到感知端在线，已改用小桌摄像头直采', 'ok');
+        startStreamCapture();
+      }
+    }catch(e){}
+    return;
+  }
+  $('#regVideo').style.display = 'block';
+  $('#regVideo').srcObject = reg.stream;
+  await $('#regVideo').play().catch(()=>{});
+  $('#btnCapture').style.display = 'inline-block';
+  $('#btnAutoCapture').style.display = 'inline-block';
+  $('#regStatus').innerHTML = '摄像头已开启 —— 正对镜头，点「采集一张」拍 <b>3~5 张</b>（可微转头部/换角度）';
+}
+
+/* —— 公共流程 —— */
+$('#btnStartReg').onclick = async ()=>{
+  const name = $('#regName').value.trim();
+  if (!name){ toast('先给成员起个称呼','warn'); $('#regName').focus(); return; }
+  reg = { id:null, name, mode:null, stream:null, shots:0, busy:false, pollTimer:null };
+  try{
+    const d = await req('/api/identities',{method:'POST',body:JSON.stringify({name})});
+    reg.id = d.id;
+  }catch(e){ toast(e.message,'err'); return; }
+  let vision = {};
+  try{ vision = await req('/api/vision'); }catch(e){}
+  $('#regGate').style.display = 'none';
+  $('#regLive').style.display = 'block';
+  if (vision.camera && vision.camera.online){
+    startStreamCapture();
+  } else {
+    startBrowserCapture();
+  }
+};
+$('#btnCapture').onclick = async ()=>{
+  if (reg.busy || !reg.stream || reg.mode !== 'browser') return;
+  reg.busy = true;
+  const v = $('#regVideo');
+  const cv = document.createElement('canvas');
+  cv.width = v.videoWidth; cv.height = v.videoHeight;
+  cv.getContext('2d').drawImage(v,0,0);
+  const dataUrl = cv.toDataURL('image/jpeg',0.9);
+  $('#regStatus').innerHTML = '识别中…';
+  try{
+    const r = await req(`/api/identities/${reg.id}/face`,{method:'POST',body:JSON.stringify({image_base64:dataUrl})});
+    reg.shots++;
+    $('#regStatus').innerHTML = `第 ${reg.shots} 张采集成功 ✓ 检测分 ${r.detect_score} · 已存 ${r.face_count} 条特征` +
+      (r.face_count>=3 ? ' <span class="tag green">已够用，可完成</span>' : ' · 建议再拍几张不同角度');
+  }catch(e){
+    $('#regStatus').innerHTML = '<span style="color:var(--err)">'+e.message+'</span>（换个角度、光线充足再采）';
+  }
+  reg.busy = false;
+};
+$('#btnAutoCapture').onclick = ()=>{
+  if (reg.busy || !reg.stream || reg.mode !== 'browser') return;
+  let n = 0;
+  const t = setInterval(()=>{
+    n++;
+    if (!reg.stream || n>3 || reg.shots>=5){ clearInterval(t); return; }
+    $('#btnCapture').click();
+  }, 1600);
+  toast('自动连拍 3 张（每 1.6s 一张，可提前停）');
+};
+$('#btnRetryCam').onclick = ()=>{ startBrowserCapture(); };
+async function finishReg(auto=false){
+  const c = reg.shots;
+  if (!auto && c===0 && !confirm('还没采到任何照片，仍然保留该成员（可稍后补录）？')) return;
+  if (reg.mode === 'sensor' && reg.id){
+    try{ await req(`/api/identities/${reg.id}/face/stream-stop`,{method:'POST',body:'{}'}); }catch(e){}
+  }
+  if (reg.pollTimer){ clearInterval(reg.pollTimer); reg.pollTimer = null; }
+  stopRegCam();
+  $('#regGate').style.display = 'block';
+  $('#regLive').style.display = 'none';
+  $('#regVideo').style.display = 'none';
+  $('#regImg').style.display = 'none';
+  $('#btnCapture').style.display='none'; $('#btnAutoCapture').style.display='none'; $('#btnRetryCam').style.display='none';
+  $('#regName').value = '';
+  toast(auto ? `已采满 ${c} 张，「${reg.name}」注册完成` : `注册完成！「${reg.name}」已入库（${c} 张）`);
+  loadIdentities();
+}
+$('#btnFinishReg').onclick = ()=>{ finishReg(false); };
+window.addEventListener('beforeunload', ()=>{ stopRegCam(); if (reg.pollTimer) clearInterval(reg.pollTimer); });
+
+/* ---------- 在镜人物（实时识别） ---------- */
+function renderVision(){
+  fetch('/api/vision').then(r=>r.json()).then(v=>{
+    const el = $('#livePerson');
+    if (!el) return;
+    const cam = v.camera && v.camera.online;
+    if (v.person){
+      const isStr = v.person.verdict==='stranger';
+      el.innerHTML = `<div class="big">${isStr?'<span style="color:var(--warn)">陌生人</span>':v.person.name}</div>` +
+        (isStr? '': `<div class="kv"><span>相似度</span><b>${(v.person.similarity*100).toFixed(1)}%</b></div>`) +
+        `<div class="kv"><span>检测分</span><b>${v.person.detect_score}</b></div>`;
+    } else {
+      el.innerHTML = cam ? '<div class="big" style="color:var(--sub)">镜头前无人</div><div class="kv"><span>摄像头</span><b>在线 · 等待人脸</b></div>'
+                          : '<div class="big" style="color:var(--sub)">未运行</div><div class="kv"><span>摄像头</span><b>离线（感知端未启动）</b></div>';
+    }
+  }).catch(()=>{});
+}
+
+/* ---------- 对话页 ---------- */
+let chatLastId = 0;
+function chatBubble(m){
+  const mine = m.role === 'user';
+  const src = m.source === 'voice' ? ' <span class="tag gray">语音</span>' : '';
+  const t = new Date(m.ts * 1000).toTimeString().slice(0,5);
+  return `<div style="display:flex;flex-direction:column;align-items:${mine?'flex-end':'flex-start'};max-width:86%">
+    <div style="font-size:11px;color:var(--sub);margin:0 6px 3px">${mine?'我':'小桌'}${src} · ${t}</div>
+    <div style="background:${mine?'linear-gradient(135deg,#1d4a55,#1a3a5c)':'var(--panel)'};border:1px solid ${mine?'#2a5a66':'var(--line)'};border-radius:12px;border-top-right-radius:${mine?'3px':'12px'};border-top-left-radius:${mine?'12px':'3px'};padding:10px 14px;font-size:13.5px;line-height:1.7;word-break:break-word">${m.text.replace(/</g,'&lt;')}</div>
+  </div>`;
+}
+async function loadChat(){
+  try{
+    const d = await req('/api/chat/log?after=' + chatLastId);
+    if (d.log.length){
+      const box = $('#chatBox');
+      if (chatLastId === 0) box.innerHTML = '';
+      d.log.forEach(m => box.insertAdjacentHTML('beforeend', chatBubble(m)));
+      chatLastId = d.log[d.log.length-1].id;
+      box.scrollTop = box.scrollHeight;
+    } else if (chatLastId === 0){
+      box.innerHTML = '<div class="loading">暂无对话 —— 按 F9 说话（需感知端运行），或在下方输入文字</div>';
+    }
+  }catch(e){}
+}
+async function sendChat(){
+  const el = $('#chatInput');
+  const text = el.value.trim();
+  if (!text) return;
+  el.value = '';
+  try{
+    await req('/api/chat/text', {method:'POST', body: JSON.stringify({text})});
+    setTimeout(loadChat, 400);
+  }catch(e){ toast(e.message,'err'); }
+}
+$('#btnChatSend').onclick = sendChat;
+$('#chatInput').addEventListener('keydown', ev=>{ if (ev.key==='Enter') sendChat(); });
+$('#btnChatClear').onclick = async ()=>{
+  try{ await req('/api/chat/clear',{method:'POST',body:'{}'}); chatLastId = 0; loadChat(); toast('对话已清空'); }catch(e){}
+};
+
+/* ---------- 启动 ---------- */
+renderPresets(); loadProviders(); loadSecurity(); loadGuards(); loadStatus(); loadIdentities(); loadChat();
+setInterval(loadStatus, 3000);
+setInterval(renderVision, 1500); renderVision();
+setInterval(loadChat, 1200);
+</script>
+</body>
+</html>

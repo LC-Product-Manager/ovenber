@@ -1,0 +1,234 @@
+"""WebSocket 事件总线 · 设备接入管理。
+
+一个大脑，多端挂载（桌宠壳 / 摄像头 / 树莓派…），device_id 区分。
+Phase 0：心跳保活 + 事件审计；Phase 1 各管线在此订阅 speech_event / face_event。
+"""
+from __future__ import annotations
+
+import json
+import time
+
+from fastapi import WebSocket, WebSocketDisconnect
+
+from src.brain import db
+from src.common import protocol
+
+
+class DeviceHub:
+    def __init__(self) -> None:
+        self._devices: dict[str, dict] = {}
+
+    def register(self, device_id: str, ws: WebSocket) -> None:
+        self._devices[device_id] = {"ws": ws, "last_seen": time.time()}
+
+    def touch(self, device_id: str) -> None:
+        if device_id in self._devices:
+            self._devices[device_id]["last_seen"] = time.time()
+
+    def unregister(self, device_id: str) -> None:
+        self._devices.pop(device_id, None)
+
+    async def send_to(self, device_id: str, message: dict) -> bool:
+        """向指定设备发消息（对话服务用它推 TTS）"""
+        d = self._devices.get(device_id)
+        if not d:
+            return False
+        await d["ws"].send_text(json.dumps(message, ensure_ascii=False))
+        return True
+
+    def first_online(self) -> str | None:
+        now = time.time()
+        for k, v in self._devices.items():
+            if now - v["last_seen"] < 15:
+                return k
+        return None
+
+    def summary(self) -> list:
+        now = time.time()
+        return [
+            {
+                "device_id": k,
+                "online": (now - v["last_seen"]) < 15,
+                "last_seen": time.strftime("%H:%M:%S", time.localtime(v["last_seen"])),
+            }
+            for k, v in self._devices.items()
+        ]
+
+
+hub = DeviceHub()
+
+# 注册采集订阅：注册中的成员直接从感知端人像流采特征（不占用浏览器摄像头）
+CAPTURE = {
+    "identity_id": None,     # 正在采集的成员；None = 无活动订阅
+    "count": 0, "last_ts": 0.0, "last_det": 0.0,
+    "min_det": 0.65,         # 检测分门槛（防模糊脸入库）
+    "interval": 1.5,         # 最小采集间隔（秒）
+    "max": 5,                # 自动停止张数
+}
+
+
+async def _handle_speech(device_id: str, data: dict) -> None:
+    """语音段 → ASR → 回显 → 对话轮（Step 2 主链路）"""
+    import asyncio as _aio
+    import base64 as _b64
+
+    from src.brain import chat as _chat
+    from src.brain import db as _db
+    from src.brain.engines import asr_engine
+
+    b64 = data.get("audio_b64") or ""
+    if not b64:
+        return
+    try:
+        wav = _b64.b64decode(b64)
+    except Exception:
+        return
+    text, asr_ms = await _aio.to_thread(asr_engine.transcribe, wav)
+    await hub.send_to(device_id, protocol.make(protocol.ASR_RESULT, "brain", {"text": text, "asr_ms": asr_ms}))
+    _db.log_event("asr_result", {"device": device_id, "ms": asr_ms, "text": text[:80]})
+    print(f"[大脑] ASR({asr_ms}ms): {text}")
+    if not text:
+        from src.brain.engines import tts_engine
+
+        fmt, data = await _aio.to_thread(tts_engine.synth, "抱歉，我没太听清，可以再说一次吗？")
+        if fmt == "mp3" and data:
+            await hub.send_to(
+                device_id,
+                protocol.make(protocol.TTS_PLAY, "brain", {
+                    "seq": 1, "fmt": "mp3",
+                    "audio_b64": _b64.b64encode(data).decode("ascii"),
+                    "text": "抱歉，我没太听清，可以再说一次吗？",
+                }),
+            )
+        return
+    await _chat.run_turn(device_id, text, "voice")
+
+
+async def _handle_face_event(device_id: str, data: dict) -> None:
+    """face_event：感知端发来的『裁剪人脸小图 + 位置』→ 提特征 → 全库比对 → 广播 + 更新在镜状态。
+    铁律：只在内存/日志处理，不落盘任何图像。"""
+    import base64
+    import time as _time
+
+    import cv2
+    import numpy as np
+
+    from src.brain.api.routes import VISION_STATE
+    from src.brain.engines.face_engine import FaceEngine
+
+    VISION_STATE["camera"] = {
+        "device_id": device_id,
+        "online": True,
+        "ts": _time.time(),
+    }
+    b64 = data.get("face_b64") or ""
+    if not b64:
+        # 无人脸心跳帧：清空在镜人物
+        if VISION_STATE.get("person"):
+            VISION_STATE["person"] = None
+            db.log_event("person_left", {"device_id": device_id})
+        return
+    try:
+        raw = base64.b64decode(b64.split(",", 1)[-1])
+        img = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except Exception:
+        return
+    if img is None:
+        return
+    try:
+        eng = FaceEngine.instance()
+    except FileNotFoundError:
+        db.log_event("face_engine_missing", {"device_id": device_id})
+        return
+    r = eng.embed_crop(img)
+    if r is None:
+        return
+    feat, det_score = r
+    res = eng.identify(feat)
+    person = {
+        "name": res["name"] if res["verdict"] != "stranger" else "陌生人",
+        "identity_id": res["identity_id"],
+        "similarity": res["sim"],
+        "verdict": res["verdict"],
+        "detect_score": round(det_score, 3),
+        "ts": _time.time(),
+    }
+    VISION_STATE["person"] = person
+    VISION_STATE["last_event_ts"] = _time.time()
+
+    # 预览图（内存，不落盘）：降采样给管理窗口实时预览
+    try:
+        pv = img
+        if pv.shape[1] > 240:
+            s = 240 / pv.shape[1]
+            pv = cv2.resize(pv, None, fx=s, fy=s)
+        ok, buf = cv2.imencode(".jpg", pv, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        if ok:
+            VISION_STATE["preview_b64"] = base64.b64encode(buf).decode("ascii")
+            VISION_STATE["preview_ts"] = _time.time()
+    except Exception:
+        pass
+
+    # 注册采集：对订阅中的成员，检测分达标即自动入库（受间隔与上限约束）
+    now = _time.time()
+    sub = CAPTURE.get("identity_id")
+    det_raw = float(data.get("det") or det_score)
+    if sub and det_raw >= CAPTURE["min_det"] and now - CAPTURE["last_ts"] >= CAPTURE["interval"]:
+        n = eng.add_feature(sub, feat, float(det_score))
+        CAPTURE.update({"count": n, "last_ts": now, "last_det": round(float(det_score), 3)})
+        db.log_event("face_captured_stream", {"identity": sub, "det": round(float(det_score), 3), "total": n})
+        if n >= CAPTURE["max"]:
+            CAPTURE["identity_id"] = None
+            db.log_event("capture_auto_stop", {"identity": sub, "total": n})
+
+    db.log_event(
+        "face_recognized",
+        {"device_id": device_id, "det": person["detect_score"],
+         "name": person["name"], "sim": person["similarity"], "verdict": person["verdict"]},
+    )
+
+
+async def device_endpoint(ws: WebSocket):
+    """端点：/ws/device?device_id=xxx —— 感知端只发事件+特征，不发原始流"""
+    device_id = ws.query_params.get("device_id", "unknown")
+    await ws.accept()
+    hub.register(device_id, ws)
+    db.log_event("device_connected", {"device_id": device_id})
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            t = msg.get("type", "")
+            if t == protocol.HEARTBEAT:
+                hub.touch(device_id)
+                await ws.send_text(json.dumps(protocol.make(protocol.HEARTBEAT, "brain"), ensure_ascii=False))
+            elif t == protocol.FACE_EVENT:
+                await _handle_face_event(device_id, msg.get("data") or {})
+            elif t == protocol.SPEECH_EVENT:
+                import asyncio as _aio
+
+                _aio.get_running_loop().create_task(_handle_speech(device_id, msg.get("data") or {}))
+            elif t == protocol.INTERRUPT:
+                from src.brain import chat as _chat
+
+                _chat.interrupt(device_id)
+                await ws.send_text(json.dumps(protocol.make(protocol.TTS_STOP, "brain"), ensure_ascii=False))
+            elif t == protocol.ASR_RESULT:
+                pass
+            else:
+                data = msg.get("data") or {}
+                db.log_event(
+                    f"bus_{t}",
+                    {
+                        "device_id": msg.get("device_id"),
+                        "keys": list(data.keys()) if isinstance(data, dict) else [],
+                    },
+                )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        hub.unregister(device_id)
+        db.log_event("device_disconnected", {"device_id": device_id})

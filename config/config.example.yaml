@@ -1,0 +1,25 @@
+# ============================================================
+# 小桌 Agent · 静态配置（首次运行自动复制为 config.yaml）
+# 设备相关，两台电脑各有一份；换机后只需改这一小段
+# 动态配置（模型接入/安全授权/值守规则）在管理窗口改，存 SQLite 热生效
+# ============================================================
+
+device:
+  name: laptop-01          # 设备名：多端挂载标识（迁移台式机改成 desktop-01）
+  audio: auto              # 麦克风（list_devices.ps1 查看后填，auto=系统默认）
+  camera: auto             # 摄像头（同上）
+
+# 质量档位（决定各引擎默认组合）：laptop-4gb | desktop-32gb | custom
+# 5090 台式机迁移时改 desktop-32gb，配合 requirements-gpu-cu128.txt
+quality_tier: laptop-4gb
+
+brain:                     # 大脑服务（浏览器/感知端都连它）
+  host: 127.0.0.1          # 台式机常驻改 0.0.0.0（局域网可访问）
+  port: 8100
+  token: ""                # 局域网访问令牌（host 改 0.0.0.0 时必填，Phase 2 实装校验）
+
+sensor:                    # 感知端（未来整体搬去树莓派的部分）
+  brain_url: ""            # 留空 = 按 brain 段自动派生
+  sample_rate: 16000
+  heartbeat_sec: 5         # 心跳间隔（秒）
+  ptt_key: f9              # 按住说话键：f9 | ctrl（Esc 永远是停止播报/打断）

@@ -1,0 +1,18 @@
+# RTX 20/30/40 系专用（含笔记本 3050 4GB）· Phase 1 模型阶段才安装
+# 安装：.venv\Scripts\python.exe -m pip install -r requirements-gpu-cu121.txt
+--extra-index-url https://download.pytorch.org/whl/cu121
+torch>=2.4,<2.8
+torchaudio>=2.4,<2.8
+opencv-python>=4.10
+
+# —— Step 2 语音（已启用）——
+funasr>=1.2
+modelscope>=1.18
+edge-tts>=6.1
+miniaudio>=1.61
+sounddevice>=0.4.6
+pyttsx3>=2.90
+
+# —— 后续步骤按需启用 ——
+# insightface==0.7.3     # Step 1 人脸升级档（当前用 OpenCV YuNet+SFace 已够）
+# ultralytics>=8.3       # Step 5 · 人形检测（YOLO11n）

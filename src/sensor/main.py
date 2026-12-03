@@ -1,0 +1,151 @@
+"""感知端进程 —— 未来整体搬去树莓派的部分，本文件不写任何 PC 专属假设。
+
+Phase 0：与大脑建立 WebSocket 事件总线 + 心跳保活（本文件主体）
+Phase 1：AudioPipeline（VAD→切段→speech_event）、
+         VisionPipeline（人脸小图→face_event）逐个点亮
+
+用法：
+  python -m src.sensor.main             # 常驻运行（start.ps1 启动）
+  python -m src.sensor.main --selftest  # 连通性自检：连大脑→心跳→退出
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+import threading
+import time
+
+from src.common import protocol
+from src.common.config import Config
+
+
+class SensorApp:
+    """感知端主对象：持有 ws 发送能力，供各管线线程安全发事件。"""
+
+    def __init__(self, ws, loop: asyncio.AbstractEventLoop, device_id: str, camera: str, ptt_key: str):
+        self.ws = ws
+        self.loop = loop
+        self.device_id = device_id
+        from src.sensor.vision import VisionPipeline
+        from src.sensor.audio import AudioPipeline
+
+        self.vision = VisionPipeline(device_id, self.send_event, camera)
+        self.audio = AudioPipeline(self, ptt_key)
+
+    def send_event(self, type_: str, data: dict) -> None:
+        """任意线程可调：把事件安全投递到 ws 发送协程"""
+        msg = protocol.make(type_, self.device_id, data)
+        try:
+            asyncio.run_coroutine_threadsafe(self.ws.send(json.dumps(msg, ensure_ascii=False)), self.loop)
+        except Exception:
+            pass  # 断线期间由外层重连逻辑兜底
+
+
+class AudioPipelineStub:
+    """占位（真实实现在 src/sensor/audio.py，由 SensorApp 持有）"""
+
+
+async def _serve_once(selftest: bool) -> int:
+    cfg = Config()
+    device_id = str(cfg.get("device.name", "sensor-01"))
+    url = str(cfg.get("sensor.brain_url"))
+    hb_sec = int(cfg.get("sensor.heartbeat_sec", 5))
+    if "device_id=" not in url:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}device_id={device_id}"
+    print(f"[感知端] device_id={device_id} -> {url}")
+
+    import websockets
+
+    try:
+        async with websockets.connect(url, open_timeout=10) as ws:
+            # 首次心跳 + 等回包（连通性验证）
+            t0 = time.time()
+            await ws.send(json.dumps(protocol.make(protocol.HEARTBEAT, device_id, {"boot": True})))
+            reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+            rtt = round((time.time() - t0) * 1000)
+            if reply.get("type") != protocol.HEARTBEAT:
+                print(f"[感知端] 大脑回包异常: {reply}")
+                return 1
+            print(f"[感知端] 大脑连接成功，心跳往返 {rtt} ms（协议 v{reply.get('v')}）")
+            if selftest:
+                return 0
+
+            # —— 常驻模式：心跳保活 + 监听大脑下发 ——
+            loop = asyncio.get_running_loop()
+            app = SensorApp(
+                ws, loop, device_id,
+                str(cfg.get("device.camera", "auto")),
+                str(cfg.get("sensor.ptt_key", "f9")),
+            )
+            app.vision.start()   # 视觉管线（Step 1）
+            app.audio.start()    # 音频管线（Step 2：F9 说话 / Esc 打断 / TTS 播放）
+            key_hint = str(cfg.get("sensor.ptt_key", "f9")).upper()
+            print(f"[感知端] 语音就绪：按住 {key_hint} 说话，松开识别；Esc 停止播报")
+            recv_task = asyncio.create_task(_recv_loop(ws, app))
+            try:
+                hb = 0
+                while True:
+                    await ws.send(json.dumps(protocol.make(protocol.HEARTBEAT, device_id, {
+                        "vision": app.vision.status,
+                        "audio": app.audio.status,
+                    })))
+                    hb += 1
+                    if hb % 24 == 0:
+                        print(f"[感知端] 运行中 · vision={app.vision.status} audio={app.audio.status}")
+                    await asyncio.sleep(hb_sec)
+            finally:
+                app.vision.stop()
+                app.audio.stop()
+                recv_task.cancel()
+        return 1  # 连接正常关闭（大脑退出）
+    except KeyboardInterrupt:
+        print("\n[感知端] 收到退出信号")
+        return 0
+    except Exception as e:
+        print(f"[感知端] 连接失败：{type(e).__name__}: {e}")
+        return 1
+
+
+async def _recv_loop(ws, app: "SensorApp") -> None:
+    """监听大脑下发：识别结果回显 / TTS 播放 / 停播"""
+    try:
+        while True:
+            msg = json.loads(await ws.recv())
+            t = msg.get("type", "?")
+            d = msg.get("data") or {}
+            if t == protocol.ASR_RESULT:
+                print(f"[感知端] 你说: {d.get('text','')}（{d.get('asr_ms','?')}ms）")
+            elif t == protocol.TTS_PLAY:
+                app.audio.on_tts_play(d)
+            elif t == protocol.TTS_STOP:
+                app.audio.stop_playback()
+                print("[感知端] 播报已停止（打断）")
+            elif t != protocol.HEARTBEAT:
+                print(f"[感知端] <- 大脑事件: {t} {str(d)[:80]}")
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        pass
+
+
+async def run(selftest: bool) -> int:
+    while True:
+        code = await _serve_once(selftest)
+        if selftest or code == 0:
+            return code
+        print("[感知端] 5 秒后重连 ...")
+        await asyncio.sleep(5)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="小桌感知端（未来搬去树莓派）")
+    ap.add_argument("--selftest", action="store_true", help="连通性自检后退出")
+    args = ap.parse_args()
+    sys.exit(asyncio.run(run(args.selftest)))
+
+
+if __name__ == "__main__":
+    main()

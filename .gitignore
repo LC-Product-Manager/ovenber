@@ -1,0 +1,34 @@
+# ===== 敏感/私有数据：绝不进云端 =====
+# 身份库（人脸/声纹生物特征）、记忆档案、审计日志 —— 只存在本机
+data/
+
+# 个人配置（由 config.example.yaml 生成，每台机器一份）
+config/config.yaml
+
+# 云端令牌 —— 只存本机文件，绝不进仓库/网盘/聊天
+.tools/cloud_token.txt
+
+# 打包产物
+dist/
+
+# 临时文件/后台任务登记表
+.temp/
+
+# ===== 大文件：新机用脚本自动复原，不进仓库 =====
+# 模型权重 937MB+ → 新机运行 download_models.ps1
+models/
+
+# Python 虚拟环境 5GB+ → 新机运行 setup.ps1
+.venv/
+
+# 绿色版 MinGit（缺 git 的机器首跑脚本时自动下载）
+.tools/git/
+
+# ===== 系统/编译垃圾 =====
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.pid
+.DS_Store
+Thumbs.db

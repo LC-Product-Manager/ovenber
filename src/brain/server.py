@@ -1,0 +1,55 @@
+"""大脑进程入口。
+
+启动：python -m uvicorn src.brain.server:app --host 127.0.0.1 --port 8100
+（日常请用 start.ps1）
+"""
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.responses import FileResponse
+
+from src.common.paths import WEB_DIR, enforce_model_cache, ensure_dirs
+
+enforce_model_cache()  # 必须先于任何模型库 import：模型一律落项目 models/
+ensure_dirs()
+
+from src.brain import db
+from src.brain.api import routes
+from src.brain.api.ws import device_endpoint
+from src.common import protocol
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db.init()
+    db.log_event("brain_start", {"protocol": protocol.VERSION})
+
+    # 预热 ASR 模型（后台线程：首次语音不再等加载）
+    import threading
+
+    def _warm():
+        try:
+            from src.brain.engines import asr_engine
+
+            asr_engine.get_model()
+            db.log_event("asr_warmed", {"state": asr_engine.STATE.get("state")})
+        except Exception as e:
+            asr_engine.STATE.update({"state": "异常", "note": f"{type(e).__name__}（torch/模型未就绪）"})
+            db.log_event("asr_warm_failed", {"error": str(e)[:120]})
+
+    threading.Thread(target=_warm, daemon=True).start()
+    yield
+    db.log_event("brain_stop", {})
+
+
+app = FastAPI(title="xiaozhuo-brain", version="0.1.0", lifespan=lifespan)
+app.include_router(routes.router)
+app.add_api_websocket_route("/ws/device", device_endpoint)
+
+
+@app.get("/", include_in_schema=False)
+def console_page():
+    """管理控制台（单文件页面，浏览器直接打开）"""
+    return FileResponse(str(WEB_DIR / "index.html"))

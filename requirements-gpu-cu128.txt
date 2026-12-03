@@ -1,0 +1,18 @@
+# RTX 50 系（Blackwell，含 5090 32GB）专用 · 迁移到台式机时安装
+# 注意：RTX 50 必须 PyTorch 2.7+ 的 cu128 轮子，cu121 轮子在 50 系上不可用
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch>=2.7
+torchaudio>=2.7
+opencv-python>=4.10
+
+# —— Step 2 语音（已启用）——
+funasr>=1.2
+modelscope>=1.18
+edge-tts>=6.1
+miniaudio>=1.61
+sounddevice>=0.4.6
+pyttsx3>=2.90
+
+# —— 升级档位另配：
+#    ASR: FireRedASR/Whisper-large-v3 · TTS: CosyVoice/GPT-SoVITS（本地克隆声线）
+#    全双工引擎: 开源全双工语音模型（见 Phase 4 计划）—— 按届时版本启用
