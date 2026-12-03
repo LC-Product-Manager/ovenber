@@ -569,6 +569,50 @@ def stream_status(iid: str):
     }
 
 
+# ---------- 外部能力 Key（搜索等） ----------
+
+class KeyBody(BaseModel):
+    bocha: str = ""
+    serpapi: str = ""
+
+
+@router.get("/api/keys")
+def get_keys():
+    from src.common.crypto import mask, unprotect
+
+    ck = db.get_setting("capability_keys", {}) or {}
+    bocha = unprotect(ck.get("bocha", ""))
+    serp = unprotect(ck.get("serpapi", ""))
+    return {
+        "bocha": {"has_key": bool(bocha), "masked": mask(bocha)},
+        "serpapi": {"has_key": bool(serp), "masked": mask(serp)},
+    }
+
+
+@router.put("/api/keys")
+def put_keys(b: KeyBody):
+    from src.common.crypto import protect
+
+    ck = db.get_setting("capability_keys", {}) or {}
+    if b.bocha:
+        ck["bocha"] = protect(b.bocha.strip())
+    if b.serpapi:
+        ck["serpapi"] = protect(b.serpapi.strip())
+    db.set_setting("capability_keys", ck)
+    db.log_event("capability_keys_saved", {"bocha": bool(b.bocha), "serpapi": bool(b.serpapi)})
+    return {"ok": True}
+
+
+@router.delete("/api/keys/{provider}")
+def del_key(provider: str):
+    if provider not in ("bocha", "serpapi"):
+        raise HTTPException(400, "仅支持 bocha / serpapi")
+    ck = db.get_setting("capability_keys", {}) or {}
+    ck.pop(provider, None)
+    db.set_setting("capability_keys", ck)
+    return {"ok": True}
+
+
 # ---------- 工具（Step 4） ----------
 
 from src.brain import tools as _tools  # noqa: F401  触发注册

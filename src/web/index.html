@@ -250,6 +250,26 @@ textarea{resize:vertical;min-height:64px}
       智谱 glm-4-flash 有免费额度。具体价格以各官网为准。
     </div>
   </div>
+  <div class="panel">
+    <h2>外部能力 Key（联网搜索）</h2>
+    <div class="desc">
+      给小桌配上搜索引擎。两把钥匙<b>任配一把</b>即可：<br>
+      · <b>博查</b>（推荐，国内直达）：<a href="https://open.bochaai.com" target="_blank" style="color:var(--acc)">open.bochaai.com</a> 登录后获取 API Key，专为 AI 设计<br>
+      · <b>SerpApi</b>（Google 结果，国外服务）：<a href="https://serpapi.com" target="_blank" style="color:var(--acc)">serpapi.com</a> 免费档 250 次/月<br>
+      配好后即可说"小桌，帮我搜一下xxx最新版本"。网页阅读（fetch_url）无需任何 Key。
+    </div>
+    <div class="row" style="max-width:640px">
+      <div><label>博查 API Key</label>
+        <input type="password" id="keyBocha" placeholder="sk-... 留空=保留已有"></div>
+      <div><label>SerpApi Key</label>
+        <input type="password" id="keySerp" placeholder="留空=保留已有"></div>
+    </div>
+    <div style="display:flex;gap:10px;margin-top:6px">
+      <button class="btn" onclick="saveKeys()">保存 Key</button>
+      <span class="testres" id="keyStatus"></span>
+    </div>
+    <div class="note" id="keyNote"></div>
+  </div>
 </section>
 
 <!-- ===== 安全授权 ===== -->
@@ -901,8 +921,30 @@ $('#btnChatClear').onclick = async ()=>{
   try{ await req('/api/chat/clear',{method:'POST',body:'{}'}); chatLastId = 0; loadChat(); toast('对话已清空'); }catch(e){}
 };
 
+/* ---------- 外部能力 Key ---------- */
+async function loadKeys(){
+  try{
+    const d = await req('/api/keys');
+    $('#keyStatus').textContent = '';
+    $('#keyNote').innerHTML =
+      '博查: ' + (d.bocha.has_key? '<span class="tag green">已配置 '+d.bocha.masked+'</span>' : '<span class="tag gray">未配置</span>') +
+      ' · SerpApi: ' + (d.serpapi.has_key? '<span class="tag green">已配置 '+d.serpapi.masked+'</span>' : '<span class="tag gray">未配置</span>');
+  }catch(e){}
+}
+async function saveKeys(){
+  try{
+    await req('/api/keys', {method:'PUT', body: JSON.stringify({
+      bocha: document.getElementById('keyBocha').value.trim(),
+      serpapi: document.getElementById('keySerp').value.trim(),
+    })});
+    document.getElementById('keyBocha').value=''; document.getElementById('keySerp').value='';
+    toast('外部能力 Key 已保存（绑机加密）');
+    loadKeys();
+  }catch(e){ toast(e.message,'err'); }
+}
+
 /* ---------- 启动 ---------- */
-renderPresets(); loadProviders(); loadSecurity(); loadGuards(); loadStatus(); loadIdentities(); loadChat();
+renderPresets(); loadProviders(); loadSecurity(); loadGuards(); loadStatus(); loadIdentities(); loadChat(); loadKeys();
 setInterval(loadStatus, 3000);
 setInterval(renderVision, 1500); renderVision();
 setInterval(loadChat, 1200);

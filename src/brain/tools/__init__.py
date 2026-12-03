@@ -14,6 +14,7 @@
 导入本包即在 registry 注册全部内置工具。
 """
 from src.brain.tools import builtin  # noqa: F401  触发注册
+from src.brain.tools import external  # noqa: F401  web_search / fetch_url
 from src.brain.tools.registry import (  # noqa: F401
     TOOLS,
     call_tool,

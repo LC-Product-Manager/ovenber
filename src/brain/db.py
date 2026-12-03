@@ -72,6 +72,8 @@ DEFAULTS = {
         "notify": {"local_popup": True, "push": False},
         "dedup_minutes": 10,
     },
+    # 外部能力 Key（DPAPI 加密存 value；bocha/serpapi 二选一即可用搜索）
+    "capability_keys": {},
 }
 
 
