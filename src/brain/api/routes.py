@@ -108,7 +108,7 @@ def status():
             "face": _face_module_state(),
             "asr": _asr_state(),
             "tts": _tts_state(),
-            "voiceprint": {"state": "未上线", "note": MODULE_NOTES["voiceprint"]},
+            "voiceprint": _vp_state(),
             "llm": {
                 "state": "已配置" if any(p.get("enabled") for p in providers) else "未配置",
                 "note": f"已接入 {len(providers)} 个模型（API Key 管理窗口填写）",
@@ -308,14 +308,36 @@ def _tts_state() -> dict:
         return {"state": "未上线", "note": MODULE_NOTES["tts"]}
 
 
+def _tts_state() -> dict:
+    try:
+        from src.brain.engines.tts_engine import STATE
+
+        return dict(STATE)
+    except Exception:
+        return {"state": "未上线", "note": MODULE_NOTES["tts"]}
+
+
+def _vp_state() -> dict:
+    try:
+        from src.brain.engines import voiceprint_engine as _ve
+
+        _ve.VoiceprintEngine.instance()
+        return dict(_ve.STATE)
+    except FileNotFoundError:
+        return {"state": "模型缺失", "note": "models/voice/campplus.bin 不存在（download_models.ps1 补）"}
+    except Exception as e:
+        return {"state": "未上线", "note": f"{MODULE_NOTES['voiceprint']}（{type(e).__name__}）"}
+
+
 @router.get("/api/identities")
 def identities():
     c = _idb()
     try:
         rows = c.execute(
-            "SELECT i.id, i.name, i.created_at, COUNT(f.id) AS n "
-            "FROM identities i LEFT JOIN face_features f ON f.identity_id = i.id "
-            "GROUP BY i.id ORDER BY i.created_at DESC"
+            "SELECT i.id, i.name, i.created_at, "
+            "(SELECT COUNT(*) FROM face_features f WHERE f.identity_id=i.id) AS nf, "
+            "(SELECT COUNT(*) FROM voice_features v WHERE v.identity_id=i.id) AS nv "
+            "FROM identities i ORDER BY i.created_at DESC"
         ).fetchall()
     finally:
         c.close()
@@ -323,7 +345,7 @@ def identities():
         {
             "id": r[0], "name": r[1],
             "created_at": time.strftime("%Y-%m-%d %H:%M", time.localtime(r[2])),
-            "face_count": r[3],
+            "face_count": r[3], "voice_count": r[4],
         }
         for r in rows
     ]
@@ -407,6 +429,88 @@ def add_face(iid: str, b: FaceImage):
     count = eng.add_feature(iid, feat, score)
     db.log_event("face_captured", {"identity": iid, "score": round(score, 3), "total": count})
     return {"ok": True, "detect_score": round(score, 3), "face_count": count}
+
+
+class VoiceSample(BaseModel):
+    audio_base64: str          # wav（16k/16bit/mono）的 base64
+
+
+@router.post("/api/identities/{iid}/voice")
+def add_voice(iid: str, s: VoiceSample):
+    """注册采集：一段 ≥1.5s 的语音（建议 3 段不同语境）→ 声纹入库"""
+    import base64 as _b64
+
+    from src.brain.engines import voiceprint_engine as _ve
+
+    c = _idb()
+    try:
+        n = c.execute("SELECT COUNT(*) FROM identities WHERE id=?", (iid,)).fetchone()[0]
+    finally:
+        c.close()
+    if not n:
+        raise HTTPException(404, "成员不存在")
+    try:
+        raw = _b64.b64decode(s.audio_base64.split(",")[-1])
+    except Exception:
+        raise HTTPException(400, "音频解码失败")
+    try:
+        eng = _ve.VoiceprintEngine.instance()
+    except FileNotFoundError:
+        raise HTTPException(503, "声纹模型缺失（models/voice/campplus.bin）")
+    r = eng.embed_wav(raw)
+    if r is None:
+        raise HTTPException(400, "音质不足：请用 16k 采样、至少 1.5 秒、安静环境下朗读")
+    emb, dur = r
+    dup = eng.identify(emb)
+    count = eng.add_feature(iid, emb, dur)
+    db.log_event("voice_captured", {"identity": iid, "dur": dur, "total": count})
+    warn = ""
+    if dup.get("verdict") == "confirmed" and dup.get("identity_id") != iid:
+        warn = f"注意：这段语音与「{dup.get('name')}」高度相似，请确认没录错人"
+    return {"ok": True, "dur": dur, "voice_count": count, "warn": warn}
+
+
+@router.get("/api/identities/{iid}/profile")
+def get_profile(iid: str):
+    c = _idb()
+    try:
+        row = c.execute("SELECT profile FROM user_profiles WHERE identity_id=?", (iid,)).fetchone()
+    finally:
+        c.close()
+    if row is None:
+        return {"facts": ""}
+    import json as _j
+
+    try:
+        d = _j.loads(row[0]) or {}
+    except Exception:
+        d = {}
+    return {"facts": d.get("facts", "")}
+
+
+class ProfileBody(BaseModel):
+    facts: str = ""
+
+
+@router.put("/api/identities/{iid}/profile")
+def put_profile(iid: str, b: ProfileBody):
+    c = _idb()
+    try:
+        n = c.execute("SELECT COUNT(*) FROM identities WHERE id=?", (iid,)).fetchone()[0]
+        if not n:
+            raise HTTPException(404, "成员不存在")
+        import json as _j
+
+        with c:
+            c.execute(
+                "INSERT INTO user_profiles(identity_id, profile, updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(identity_id) DO UPDATE SET profile=excluded.profile, updated_at=excluded.updated_at",
+                (iid, _j.dumps({"facts": b.facts[:2000]}, ensure_ascii=False), time.time()),
+            )
+    finally:
+        c.close()
+    db.log_event("profile_saved", {"id": iid, "len": len(b.facts)})
+    return {"ok": True}
 
 
 @router.post("/api/identities/recognize")
@@ -513,11 +617,15 @@ def vision_state():
     """实时在镜状态（感知端 face_event → ws.py 更新 VISION_STATE）"""
     now = time.time()
     p = VISION_STATE.get("person")
+    now = time.time()
     if p and now - p.get("ts", 0) > 30:  # 30 秒无更新视为人已离开
         p = None
     cam = VISION_STATE.get("camera")
     if cam and now - cam.get("ts", 0) > 30:  # 感知端掉线 30 秒后置离线
         cam = None
+    spk = VISION_STATE.get("speaker")
+    if spk and now - spk.get("ts", 0) > 45:  # 最近一次说话人（45 秒内有效）
+        spk = None
     pv = VISION_STATE.get("preview_b64")
     pv_ts = VISION_STATE.get("preview_ts", 0)
     if pv and now - pv_ts > 6:  # 预览过期视为人不在镜
@@ -525,6 +633,7 @@ def vision_state():
     return {
         "person": p,
         "camera": cam,
+        "speaker": spk,
         "feature_version": _fe.FEATURE_VERSION,
         "preview_b64": pv,
         "preview_ts": pv_ts or None,

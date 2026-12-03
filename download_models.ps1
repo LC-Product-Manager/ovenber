@@ -40,10 +40,26 @@ if (-not ($yunetOk -and $sfaceOk)) {
     Write-Host "[1/2] 人脸模型已存在，跳过" -ForegroundColor Green
 }
 
-if ($FaceOnly) { Write-Host "`n人脸模型就绪。语音模型（SenseVoice 937MB）需要时去掉 -FaceOnly 再跑。" -ForegroundColor Green; exit 0 }
+if ($FaceOnly) { Write-Host "`n人脸模型就绪。声纹/感知语音模型需要时去掉 -FaceOnly 再跑。" -ForegroundColor Green; exit 0 }
 
-# ---------- 2) 语音模型（SenseVoice-Small，约 937MB，走 modelscope 国内 CDN） ----------
-Write-Host "[2/2] 语音模型 SenseVoice-Small（937MB，支持断点续传由 modelscope 处理）..."
+# ---------- 2) 声纹模型（CAM++ 28MB，Step 3） ----------
+$vpBin = 'models\voice\campplus.bin'
+if (-not (Test-Path $vpBin)) {
+    Write-Host "[2/3] 声纹模型 CAM++（modelscope）..."
+    New-Item -ItemType Directory -Force -Path 'models\voice' | Out-Null
+    $env:MODELSCOPE_CACHE = Join-Path $PSScriptRoot 'models\modelscope'
+    & $py -c "from modelscope.hub.snapshot_download import snapshot_download; snapshot_download('iic/speech_campplus_sv_zh-cn_16k-common')"
+    if ($LASTEXITCODE -ne 0) { throw "声纹模型下载失败（重跑续传）" }
+    $snap = Get-ChildItem 'models\modelscope' -Recurse -Filter 'campplus_cn_common.bin' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($snap) { Copy-Item $snap.FullName $vpBin -Force }
+    if (-not (Test-Path $vpBin)) { throw "campplus.bin 未落地，请重跑" }
+    Write-Host "  ✓ campplus.bin ok" -ForegroundColor Green
+} else {
+    Write-Host "[2/3] 声纹模型已存在，跳过" -ForegroundColor Green
+}
+
+# ---------- 3) 语音模型（SenseVoice-Small，约 937MB，走 modelscope 国内 CDN） ----------
+Write-Host "[3/3] 语音模型 SenseVoice-Small（937MB，支持断点续传由 modelscope 处理）..."
 $env:MODELSCOPE_CACHE = Join-Path $PSScriptRoot 'models\modelscope'
 & $py -c "from modelscope.hub.snapshot_download import snapshot_download; p = snapshot_download('iic/SenseVoiceSmall'); print('SENSEVOICE_PATH=' + p)"
 if ($LASTEXITCODE -ne 0) { throw "SenseVoice 下载失败（重跑本脚本即可续传）" }

@@ -12,7 +12,10 @@ edge-tts>=6.1
 miniaudio>=1.61
 sounddevice>=0.4.6
 pyttsx3>=2.90
+# transformers 5.x 要求 torch>=2.6（本档钉 2.5.1+cu121），锁定 4.46.3
+transformers==4.46.3
+
+# —— Step 3 声纹（vendored CAMPPlus 架构见 src/brain/engines/vendors；权重 download_models.ps1）——
 
 # —— 后续步骤按需启用 ——
-# insightface==0.7.3     # Step 1 人脸升级档（当前用 OpenCV YuNet+SFace 已够）
 # ultralytics>=8.3       # Step 5 · 人形检测（YOLO11n）

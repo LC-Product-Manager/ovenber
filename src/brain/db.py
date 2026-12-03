@@ -41,6 +41,21 @@ CREATE TABLE IF NOT EXISTS face_features(
   version INTEGER NOT NULL,
   created_at REAL NOT NULL
 );
+-- 声纹特征（Step 3；结构与 face_features 同构，model 换档时 version+1 触发重录）
+CREATE TABLE IF NOT EXISTS voice_features(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  identity_id TEXT NOT NULL,
+  feature BLOB NOT NULL,
+  quality REAL,
+  version INTEGER NOT NULL,
+  created_at REAL NOT NULL
+);
+-- per-user 记忆档案（聊过的偏好，Step 3 起在对话中积累）
+CREATE TABLE IF NOT EXISTS user_profiles(
+  identity_id TEXT PRIMARY KEY,
+  profile TEXT,
+  updated_at REAL NOT NULL
+);
 """
 
 # 安全默认值：整理只碰桌面/下载、清理只碰临时缓存、删除强制回收站、超限二次确认

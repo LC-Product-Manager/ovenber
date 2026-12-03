@@ -68,13 +68,14 @@ CAPTURE = {
 
 
 async def _handle_speech(device_id: str, data: dict) -> None:
-    """语音段 → ASR → 回显 → 对话轮（Step 2 主链路）"""
+    """语音段 → [ASR ∥ 声纹] → 双模融合 → 对话轮（Step 3 起含声纹身份）"""
     import asyncio as _aio
     import base64 as _b64
 
     from src.brain import chat as _chat
     from src.brain import db as _db
     from src.brain.engines import asr_engine
+    from src.brain.engines import voiceprint_engine as _vpe
 
     b64 = data.get("audio_b64") or ""
     if not b64:
@@ -83,25 +84,86 @@ async def _handle_speech(device_id: str, data: dict) -> None:
         wav = _b64.b64decode(b64)
     except Exception:
         return
-    text, asr_ms = await _aio.to_thread(asr_engine.transcribe, wav)
-    await hub.send_to(device_id, protocol.make(protocol.ASR_RESULT, "brain", {"text": text, "asr_ms": asr_ms}))
-    _db.log_event("asr_result", {"device": device_id, "ms": asr_ms, "text": text[:80]})
-    print(f"[大脑] ASR({asr_ms}ms): {text}")
+
+    # —— 并联：ASR 与声纹同时跑，回来后融合 ——
+    text_ms = await _aio.to_thread(asr_engine.transcribe, wav)
+
+    vp_res: dict = {}
+    try:
+        vp_eng = _vpe.VoiceprintEngine.instance()
+        r = await _aio.to_thread(vp_eng.embed_wav, wav)
+        if r:
+            emb, dur = r
+            vp_res = vp_eng.identify(emb)
+            vp_res["_dur"] = dur
+            _db.log_event("voiceprint_result", {
+                "verdict": vp_res.get("verdict"), "name": vp_res.get("name"),
+                "sim": vp_res.get("sim"), "dur": dur,
+            })
+    except FileNotFoundError:
+        pass  # 模型缺失时静默降级（模块状态页可见）
+    except Exception as e:
+        _db.log_event("voiceprint_error", {"error": str(e)[:100]})
+
+    # —— 双模融合：说话人以声纹优先（人可能背对镜头），人像作旁证 ——
+    from src.brain.api.routes import VISION_STATE
+
+    face_p = (VISION_STATE or {}).get("person") or {}
+    face_name = face_p.get("name") if face_p.get("verdict") == "confirmed" else ""
+    spk: dict = {}
+    if vp_res.get("verdict") == "confirmed":
+        spk = {"name": vp_res["name"], "identity_id": vp_res["identity_id"],
+               "by": "voice", "sim": vp_res["sim"],
+               "face_agree": bool(face_name == vp_res["name"])}
+    elif vp_res.get("verdict") == "suspect":
+        if face_name:
+            spk = {"name": face_name, "identity_id": face_p.get("identity_id"),
+                   "by": "face", "sim": face_p.get("similarity")}
+        else:
+            spk = {"name": vp_res.get("name") or "", "by": "suspect", "sim": vp_res.get("sim")}
+    elif vp_res:
+        if face_name:
+            spk = {"name": face_name, "identity_id": face_p.get("identity_id"),
+                   "by": "face", "sim": face_p.get("similarity")}
+        else:
+            spk = {"name": "", "by": "stranger"}
+    else:
+        if face_name:
+            spk = {"name": face_name, "identity_id": face_p.get("identity_id"),
+                   "by": "face", "sim": face_p.get("similarity")}
+        else:
+            spk = {"name": "", "by": "unknown"}
+
+    text, asr_ms = text_ms
+    await hub.send_to(
+        device_id,
+        protocol.make(protocol.ASR_RESULT, "brain", {
+            "text": text, "asr_ms": asr_ms,
+            "speaker": {"name": spk.get("name"), "by": spk.get("by"), "sim": spk.get("sim")},
+        }),
+    )
+    _db.log_event("asr_result", {
+        "device": device_id, "ms": asr_ms, "text": text[:80],
+        "speaker": spk.get("name"), "by": spk.get("by"),
+    })
+    print(f"[大脑] ASR({asr_ms}ms): {text} | 说话人={spk.get('name') or '陌生人'}（{spk.get('by')}）")
+
+    # 会话内当前说话人（chat 与身份页会读）
+    import time as _t
+
+    VISION_STATE["speaker"] = {**spk, "ts": _t.time()}
+
     if not text:
         from src.brain.engines import tts_engine
 
-        fmt, data = await _aio.to_thread(tts_engine.synth, "抱歉，我没太听清，可以再说一次吗？")
-        if fmt == "mp3" and data:
-            await hub.send_to(
-                device_id,
-                protocol.make(protocol.TTS_PLAY, "brain", {
-                    "seq": 1, "fmt": "mp3",
-                    "audio_b64": _b64.b64encode(data).decode("ascii"),
-                    "text": "抱歉，我没太听清，可以再说一次吗？",
-                }),
-            )
+        fmt, d = await _aio.to_thread(tts_engine.synth, "抱歉，我没太听清，可以再说一次吗？")
+        if fmt == "mp3" and d:
+            await hub.send_to(device_id, protocol.make(
+                protocol.TTS_PLAY, "brain",
+                {"seq": 1, "fmt": "mp3", "audio_b64": _b64.b64encode(d).decode("ascii"),
+                 "text": "抱歉，我没太听清，可以再说一次吗？"}))
         return
-    await _chat.run_turn(device_id, text, "voice")
+    await _chat.run_turn(device_id, text, "voice", speaker=spk)
 
 
 async def _handle_face_event(device_id: str, data: dict) -> None:

@@ -173,6 +173,10 @@ textarea{resize:vertical;min-height:64px}
       <div id="livePerson"><div class="big" style="color:var(--sub)">读取中…</div></div>
       <div class="note" style="margin-top:6px">感知端摄像头实时识别（1.5s 刷新）</div>
     </div>
+    <div class="card"><h3>最近说话人</h3>
+      <div id="liveSpeaker"><div class="big" style="color:var(--sub)">尚无说话</div></div>
+      <div class="note" style="margin-top:6px">声纹识别（说话即认人，不看镜头也认得）</div>
+    </div>
   </div>
 
   <div class="panel">
@@ -317,6 +321,14 @@ desktop.ini
           </div>
           <div class="note">提示：光线充足、摘掉口罩；换角度（正面/微左/微右）多采几张更准。</div>
         </div>
+      </div>
+      <div id="regVoicePanel" style="margin-top:16px;border-top:1px dashed var(--line);padding-top:14px">
+        <div style="font-size:13px;margin-bottom:8px"><b>第二步 · 声纹</b>（可选，推荐）—— 对麦克风说 3 句话，小桌就能"听声认人"（背对镜头也能认出你）</div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+          <button class="btn ghost" id="btnVoiceStart">🎙️ 录一句（约3秒）</button>
+          <span id="voiceStatus" style="font-size:12.5px;color:var(--sub)">已采 0 / 建议 3 句</span>
+        </div>
+        <div class="note">朗读任意内容（如"小桌你好，我是XXX，平时喜欢听音乐"），每句不同语气更准。注册时别按 F9 即可，麦克风无冲突。</div>
       </div>
     </div>
   </div>
@@ -580,21 +592,90 @@ async function loadIdentities(){
         <div class="info">
           <div class="name">${m.name}
             <span class="tag ${m.face_count>=3?'green':'amber'}">人脸×${m.face_count}</span>
-            ${m.face_count>=3?'':'<span class="tag gray">建议补录到3张+</span>'}
+            <span class="tag ${m.voice_count>=3?'cyan':(m.voice_count?'amber':'gray')}">声纹×${m.voice_count}</span>
           </div>
           <div class="meta">注册于 ${m.created_at} · 数据仅存本机</div>
+          <div class="meta" id="pf-${m.id}" style="margin-top:4px"></div>
         </div>
-        <div class="actions">
+        <div class="actions" style="flex-direction:column;align-items:flex-end;gap:6px">
+          <button class="btn ghost mini" onclick="editProfile('${m.id}')">档案</button>
           <button class="btn danger mini" onclick="delIdentity('${m.id}','${m.name}')">删除全部数据</button>
         </div>
       </div>`).join('');
+    // 异步拉档案预览
+    d.members.forEach(async m=>{
+      try{
+        const pf = await req(`/api/identities/${m.id}/profile`);
+        const el = document.getElementById('pf-'+m.id);
+        if (el) el.textContent = pf.facts ? '档案：'+pf.facts.slice(0,60)+(pf.facts.length>60?'…':'') : '档案：（空——点右侧"档案"补充，小桌会记住TA的偏好）';
+      }catch(e){}
+    });
   }catch(e){ toast('身份库读取失败：'+e.message,'err'); }
 }
 window.delIdentity = async (id,name)=>{
-  if (!confirm('删除「'+name+'」的全部数据（人脸特征与档案）？此操作不可恢复。')) return;
+  if (!confirm('删除「'+name+'」的全部数据（人脸特征、声纹与档案）？此操作不可恢复。')) return;
   try{ await req('/api/identities/'+id,{method:'DELETE'}); toast('已删除'); loadIdentities(); }
   catch(e){ toast(e.message,'err'); }
 };
+window.editProfile = async (id)=>{
+  const cur = await req(`/api/identities/${id}/profile`);
+  const v = prompt('小桌会把这个人的偏好/信息记进对话上下文。\n（示例：喜欢被叫王哥；爱吃辣；爱听周杰伦；说话简短点）', cur.facts||'');
+  if (v === null) return;
+  try{ await req(`/api/identities/${id}/profile`,{method:'PUT',body:JSON.stringify({facts:v})});
+       toast('档案已保存 ✓（下次对话生效）'); loadIdentities(); }
+  catch(e){ toast(e.message,'err'); }
+};
+
+/* —— 声纹采样（浏览器麦克风 →16k wav → 大脑入库） —— */
+let vpCtx = null;
+async function recordVoiceOnce(){
+  if (!reg.id) { toast('先完成人脸采集步骤','warn'); return; }
+  const btn = $('#btnVoiceStart'), st = $('#voiceStatus');
+  btn.disabled = true; btn.textContent = '● 录音中…';
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false, noiseSuppression:true}});
+    const ctx = new (window.AudioContext||window.webkitAudioContext)({sampleRate:16000});
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    const done = new Promise(res=>{
+      const t0 = Date.now();
+      proc.onaudioprocess = ev=>{
+        chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+        if (Date.now()-t0 >= 3200){ proc.disconnect(); res(); }
+      };
+    });
+    src.connect(proc); proc.connect(ctx.destination);
+    await done;
+    stream.getTracks().forEach(t=>t.stop());
+    await ctx.close();
+    // 编码 16k mono int16 wav
+    let n=0; chunks.forEach(c=>n+=c.length);
+    if (n < 16000*1.5) { toast('太短了（至少1.5秒），再试','warn'); return; }
+    const pcm = new Int16Array(n);
+    let o=0; chunks.forEach(c=>{ for(let i=0;i<c.length;i++){ const v=Math.max(-1,Math.min(1,c[i])); pcm[o++] = v<0? v*0x8000 : v*0x7FFF; } });
+    const hdr = new ArrayBuffer(44); const dv = new DataView(hdr);
+    const ws=(off,s)=>{for(let i=0;i<s.length;i++)dv.setUint8(off+i,s.charCodeAt(i));};
+    ws(0,'RIFF'); dv.setUint32(4,36+pcm.length*2,true); ws(8,'WAVE'); ws(12,'fmt ');
+    dv.setUint32(16,16,true); dv.setUint16(20,1,true); dv.setUint16(22,1,true);
+    dv.setUint32(24,16000,true); dv.setUint32(28,32000,true); dv.setUint16(32,2,true); dv.setUint16(34,16,true);
+    ws(36,'data'); dv.setUint32(40,pcm.length*2,true);
+    const blob = new Blob([hdr, pcm.buffer], {type:'audio/wav'});
+    const b64 = await new Promise(r=>{const fr=new FileReader(); fr.onload=()=>r(fr.result.split(',')[1]); fr.readAsDataURL(blob);});
+    const r = await req(`/api/identities/${reg.id}/voice`, {method:'POST', body: JSON.stringify({audio_base64:b64})});
+    reg.voiceCount = (reg.voiceCount||0)+1;
+    st.textContent = `已采 ${reg.voiceCount} / 建议 3 句` + (r.warn? ' ⚠':'');
+    if (r.warn) toast(r.warn, 'warn');
+    else toast(`第 ${reg.voiceCount} 句已入库 ✓（${r.dur}s）`);
+    if (reg.voiceCount>=3) toast('声纹样本已够用，可以点「完成」了');
+  }catch(e){
+    if (e.name==='NotAllowedError') toast('麦克风权限被拒绝（地址栏 🎤 → 允许）','err');
+    else toast('录音失败：'+e.message,'err');
+  }finally{
+    btn.disabled = false; btn.textContent = '🎙️ 录一句（约3秒）';
+  }
+}
+$('#btnVoiceStart').onclick = ()=>{ if (!reg.busy) recordVoiceOnce(); };
 
 /* —— 模式一：感知端流式采集（小桌摄像头直采，推荐路径） —— */
 async function startStreamCapture(){
@@ -734,7 +815,9 @@ async function finishReg(auto=false){
   $('#regImg').style.display = 'none';
   $('#btnCapture').style.display='none'; $('#btnAutoCapture').style.display='none'; $('#btnRetryCam').style.display='none';
   $('#regName').value = '';
-  toast(auto ? `已采满 ${c} 张，「${reg.name}」注册完成` : `注册完成！「${reg.name}」已入库（${c} 张）`);
+  const vs = document.getElementById('voiceStatus');
+  if (vs) vs.textContent = '已采 0 / 建议 3 句';
+  toast(auto ? `已采满 ${c} 张，「${reg.name}」注册完成` + ((reg.voiceCount||0)>=1?`（人脸${c}+声纹${reg.voiceCount}）`:'') : `注册完成！「${reg.name}」已入库（人脸${c} · 声纹${reg.voiceCount||0}）`);
   loadIdentities();
 }
 $('#btnFinishReg').onclick = ()=>{ finishReg(false); };
@@ -744,8 +827,18 @@ window.addEventListener('beforeunload', ()=>{ stopRegCam(); if (reg.pollTimer) c
 function renderVision(){
   fetch('/api/vision').then(r=>r.json()).then(v=>{
     const el = $('#livePerson');
+    const spkEl = document.getElementById('liveSpeaker');
     if (!el) return;
     const cam = v.camera && v.camera.online;
+    if (spkEl){
+      if (v.speaker){
+        const by = {voice:'声纹', face:'人脸', suspect:'疑似', stranger:'陌生人', unknown:'未知'}[v.speaker.by]||v.speaker.by;
+        spkEl.innerHTML = `<div class="big" style="font-size:16px">${v.speaker.name||'陌生人'} <span class="tag cyan">${by}</span></div>` +
+          `<div class="kv"><span>方式</span><b>${by}${v.speaker.sim? ' · '+(v.speaker.sim*100).toFixed(1)+'%':''}</b></div>`;
+      } else {
+        spkEl.innerHTML = '<div class="big" style="font-size:16px;color:var(--sub)">尚无说话</div><div class="kv"><span>最近说话人</span><b>45s 内有效</b></div>';
+      }
+    }
     if (v.person){
       const isStr = v.person.verdict==='stranger';
       el.innerHTML = `<div class="big">${isStr?'<span style="color:var(--warn)">陌生人</span>':v.person.name}</div>` +

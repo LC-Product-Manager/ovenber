@@ -59,10 +59,11 @@ def clear_chat() -> None:
 class ChatTurn:
     """一次完整对话轮：可被 INTERRUPT 取消"""
 
-    def __init__(self, device_id: str | None, user_text: str, source: str):
+    def __init__(self, device_id: str | None, user_text: str, source: str, speaker: dict | None = None):
         self.device_id = device_id
         self.source = source
         self.user_text = user_text
+        self.speaker = speaker or {}
         self.cancel = threading.Event()
         self.full_reply = ""
         self.interrupted = False
@@ -164,21 +165,49 @@ class ChatTurn:
     # ---------- 主流程 ----------
 
     async def run(self):
-        _log_add("user", self.user_text, self.source)
-        db.log_event("chat_turn", {"source": self.source, "text": self.user_text[:80]})
+        _log_add("user", self.user_text, self.source, self._speaker_label())
+        db.log_event("chat_turn", {"source": self.source, "text": self.user_text[:80],
+                                   "speaker": self.speaker.get("name")})
 
-        # 上下文：系统提示 + 身份（在镜人物）+ 记忆
+        # —— 身份上下文：本轮说话人（声纹/人脸双模）优先，在镜人像旁证 ——
         from src.brain.api.routes import VISION_STATE
 
+        spk = self.speaker or {}
         p = (VISION_STATE or {}).get("person") or {}
         ident = ""
-        if p.get("verdict") == "confirmed" and p.get("name"):
-            ident = f"当前正在和你说话的人是「{p['name']}」（摄像头已确认）。"
+        profile_hint = ""
+        name = spk.get("name") or ""
+        iid = spk.get("identity_id") or ""
+        if name and spk.get("by") in ("voice", "face"):
+            by_txt = "声纹已确认" if spk.get("by") == "voice" else "人脸已确认"
+            agree = "，与摄像头人像一致" if spk.get("face_agree") else ""
+            ident = f"当前正在和你说话的人是「{name}」（{by_txt}{agree}）。"
+        elif p.get("verdict") == "confirmed" and p.get("name"):
+            name = p["name"]
+            iid = p.get("identity_id") or ""
+            ident = f"当前正在和你说话的人是「{name}」（摄像头已确认）。"
         elif p:
             ident = "摄像头前有未被识别的人（可能是陌生人或用户）。"
+
+        # per-user 记忆档案（聊过的偏好）
+        if iid:
+            try:
+                import sqlite3
+
+                c = db._conn()
+                row = c.execute("SELECT profile FROM user_profiles WHERE identity_id=?", (iid,)).fetchone()
+                c.close()
+                if row and row[0]:
+                    import json as _j
+
+                    prof = _j.loads(row[0])
+                    if isinstance(prof, dict) and prof.get("facts"):
+                        profile_hint = " TA的档案：" + str(prof["facts"]) + "。"
+            except Exception:
+                pass
         hist = chat_log()[-_MAX_HISTORY:-1]  # 除刚插入的 user 之外
         self.messages = (
-            [{"role": "system", "content": SYSTEM_PROMPT + (" " + ident if ident else "")}]
+            [{"role": "system", "content": SYSTEM_PROMPT + (" " + ident if ident else "") + profile_hint}]
             + [{"role": h["role"], "content": h["text"]} for h in hist if h["role"] in ("user", "assistant")]
             + [{"role": "user", "content": self.user_text}]
         )
@@ -217,6 +246,13 @@ class ChatTurn:
             {"interrupted": self.interrupted, "reply_len": len(self.full_reply), "source": self.source},
         )
 
+    def _speaker_label(self) -> str:
+        """日志展示用：带上说话人标记"""
+        n = self.speaker.get("name") or ""
+        by = self.speaker.get("by") or ""
+        tag = f"·{by}={n}" if (n or by) else ""
+        return self.source + tag
+
     async def _speak(self, text: str):
         """一句 → TTS → 发感知端（保序：await 完成再进下一句）。
         无设备在线（纯文字模式）时跳过合成，回复即刻入库。"""
@@ -233,8 +269,8 @@ class ChatTurn:
             )
 
 
-async def run_turn(device_id: str | None, text: str, source: str) -> ChatTurn:
-    turn = ChatTurn(device_id, text, source)
+async def run_turn(device_id: str | None, text: str, source: str, speaker: dict | None = None) -> ChatTurn:
+    turn = ChatTurn(device_id, text, source, speaker=speaker)
     ACTIVE[device_id or "console"] = turn
     try:
         await turn.run()
