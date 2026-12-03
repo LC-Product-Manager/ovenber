@@ -81,7 +81,6 @@ if (-not (Test-Path '.git')) {
     & $git init -b main
     if ($LASTEXITCODE -ne 0) { throw "git init 失败" }
 }
-& $git @gitArgs remote | Out-Null
 $origin = & $git remote
 if ($origin -notmatch 'origin') { & $git remote add origin $Url }
 
