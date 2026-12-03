@@ -414,6 +414,126 @@ def _tool_guard_mode(action: str = "status", mode: str = "") -> dict:
 
 
 # ============================================================
+# 4c) guard_history / check_stranger —— 陌生人历史回查 + 实时视线检查
+#     数据源：events 审计流（kind=face_recognized 原始识别 / guard_alert 引擎告警）
+#     铁律：仅判定结论，无任何图像留存；瞬时单帧如实标注疑似误检，不夸大
+# ============================================================
+
+def _fmt_hm(ts: float) -> str:
+    return _dt.datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+
+
+def _tool_guard_history(hours: float = 24) -> dict:
+    """hours: 回看窗口（1~72）。双源：识别流 face_recognized（原始）+ guard_alert（引擎防抖后）。"""
+    try:
+        hours = min(max(float(hours or 24), 1.0), 72.0)
+    except (TypeError, ValueError):
+        hours = 24.0
+    since = _now() - hours * 3600
+    since_hm = _dt.datetime.fromtimestamp(since).strftime("%m-%d %H:%M")
+
+    # 源1：原始识别流里的生脸行（LIKE 预筛 + Python json 复核 verdict，双重防误伤）
+    rec_rows: list[tuple] = []
+    with_id = []
+    try:
+        c = db._conn()
+        try:
+            rec_rows = c.execute(
+                "SELECT ts, data FROM events WHERE ts>=? AND kind='face_recognized' "
+                "AND (data LIKE '%stranger%' OR data LIKE '%suspect%') ORDER BY ts ASC LIMIT 5000",
+                (since,),
+            ).fetchall()
+            with_id = c.execute(
+                "SELECT ts, data FROM events WHERE ts>=? AND kind='guard_alert' ORDER BY ts ASC LIMIT 500",
+                (since,),
+            ).fetchall()
+        finally:
+            c.close()
+    except Exception as e:
+        return {"ok": False, "error": f"审计库读取失败: {type(e).__name__}"}
+
+    faces = []
+    for ts, data in rec_rows:
+        try:
+            d = json.loads(data or "{}")
+        except Exception:
+            continue
+        if d.get("verdict") in ("stranger", "suspect"):
+            faces.append((ts, d))
+    alerts = []
+    for ts, data in with_id:
+        try:
+            alerts.append((ts, json.loads(data or "{}")))
+        except Exception:
+            pass
+
+    # 聚类：相邻记录间隔 ≤60s 归为同一出现片段
+    eps = []
+    for ts, d in faces:
+        cur = eps[-1] if eps else None
+        if cur and ts - cur["end"] <= 60:
+            cur["end"] = ts
+            cur["frames"] += 1
+            v = d.get("verdict")
+            cur["v"][v] = cur["v"].get(v, 0) + 1
+            cur["det"] = max(cur["det"], float(d.get("det") or 0))
+            cur["sim"] = max(cur["sim"], float(d.get("sim") or 0))
+        else:
+            eps.append({
+                "start": ts, "end": ts, "frames": 1, "det": float(d.get("det") or 0),
+                "sim": float(d.get("sim") or 0), "v": {d.get("verdict"): 1},
+            })
+
+    lines = [f"【陌生人历史回查 · 近 {hours:g} 小时（{since_hm} 起）】"]
+    if not eps:
+        lines.append("原始识别流：未检出过陌生人或疑似面孔。")
+    else:
+        lines.append(f"原始识别流：共 {len(eps)} 个出现片段 ——")
+        for i, e in enumerate(eps, 1):
+            span = max(e["end"] - e["start"], 0.0)
+            vtxt = "/".join(f"{k}×{n}" for k, n in e["v"].items())
+            detail = (
+                f"{i:>2}. {_fmt_hm(e['start'])} ~ {_fmt_hm(e['end'])}："
+                f"持续约 {span:.0f} 秒，{e['frames']} 帧，判定 {vtxt}，检测分最高 {e['det']:.2f}"
+            )
+            if e["frames"] <= 2 or span < 3:
+                detail += " —— 仅一两帧，属识别瞬时不稳（如侧脸/低头/遮挡），未必真的有陌生人"
+            lines.append(detail)
+    if not alerts:
+        lines.append("值守告警：无（该时段未触发过布防告警）。")
+    else:
+        lines.append(f"值守引擎告警：{len(alerts)} 条 ——")
+        for ts, a in alerts:
+            lines.append(
+                f"   {_fmt_hm(ts)} [{a.get('mode','')}模式] "
+                f"{'告警' if a.get('level')=='alert' else '家人通知'}：{a.get('name','')}（{a.get('verdict','')}）"
+            )
+    lines.append("口径说明：识别流为每秒原始判定（含误检）；引擎告警为防抖后确认的正式事件。均仅存结论，不留任何图像。")
+    return {"ok": True, "result": "\n".join(lines)}
+
+
+def _tool_check_stranger() -> dict:
+    """实时视线检查：读最近一次识别状态（感知端持续推流，秒级新鲜）。"""
+    from src.brain.api.routes import VISION_STATE
+
+    cam = VISION_STATE.get("camera")
+    if not cam or _now() - (cam.get("ts") or 0) > 12:
+        return {"ok": False, "error": "感知端/摄像头不在线（start.ps1 后生效），暂时无法看画面"}
+    p = VISION_STATE.get("person")
+    if not p or _now() - p.get("ts", 0) > 6:
+        return {"ok": True, "result": "刚看过镜头：当前画面里没有人。"}
+
+    sim = round((p.get("similarity") or 0) * 100)
+    det = p.get("detect_score")
+    v = p.get("verdict")
+    if v == "stranger":
+        return {"ok": True, "result": f"镜头里有一张未被识别的面孔（陌生人判定，不是任何已注册成员），检测分 {det}，最高相似度 {sim}%（对不上库内成员）。如非预期，请注意现场。"}
+    if v == "suspect":
+        return {"ok": True, "result": f"镜头里的人疑似「{p.get('name')}」（相似度 {sim}%）但未达确认标准，建议人工看一眼。"}
+    return {"ok": True, "result": f"镜头里是「{p.get('name')}」（已确认成员，相似度 {sim}%）。当前画面没有陌生人。"}
+
+
+# ============================================================
 # 5) organize_desktop —— dry-run / execute / undo
 # ============================================================
 
@@ -711,6 +831,16 @@ register(
     "guard_mode", "值守模式开关：用户说「我要出门了/布防/看好家」→ arm（白天默认away，说「我要睡了/晚安」也 arm 且 mode=night）；说「我回来了/到家了/撤防」→ disarm；问「值守状态」→ status",
     {"action": "arm|disarm|status", "mode": "布防目标模式 away|night，默认 away"},
     _tool_guard_mode,
+)
+register(
+    "guard_history", "回查陌生人出现的历史记录（审计库）。用户问「今天/昨晚/最近有没有陌生人来过」「上次陌生人什么时候」「查一下历史值守记录」时必用",
+    {"hours": "回看小时数：默认24，可到72；问今天=24、最近三天=72"},
+    _tool_guard_history,
+)
+register(
+    "check_stranger", "立即看当前镜头画面有没有陌生人（实时视线检查）。用户说「看看现在镜头里/现在家里有生人吗/帮我看看周围/当前画面」时必用",
+    {},
+    _tool_check_stranger,
 )
 register(
     "organize_desktop", "整理桌面/下载目录的文件（按类型归类到「整理」文件夹）。危险操作：必须先 phase=preview 获得token，用户确认后才能 phase=execute",

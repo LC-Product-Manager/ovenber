@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS events(
   kind TEXT NOT NULL,
   data TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_events_kind_ts ON events(kind, ts);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 -- 身份库（成员 = 称呼 + 人脸/声纹特征 + 档案）
 CREATE TABLE IF NOT EXISTS identities(
   id TEXT PRIMARY KEY,
@@ -128,14 +130,31 @@ def set_setting(key: str, value) -> None:
             c.close()
 
 
+_PRUNE_RETAIN_DAYS = 7        # events 审计保留 7 天（识别流每秒一条，不修剪会无限膨胀）
+_PRUNE_INTERVAL_SEC = 6 * 3600
+_last_prune = 0.0
+
+
+def _maybe_prune(c: sqlite3.Connection, now: float) -> int:
+    """懒修剪：距上次≥6h 才执行，返回删除行数。"""
+    global _last_prune
+    if now - _last_prune < _PRUNE_INTERVAL_SEC:
+        return 0
+    _last_prune = now
+    cur = c.execute("DELETE FROM events WHERE ts < ?", (now - _PRUNE_RETAIN_DAYS * 86400,))
+    return cur.rowcount or 0
+
+
 def log_event(kind: str, data: dict | None = None) -> None:
+    now = time.time()
     with _lock:
         c = _conn()
         try:
             with c:
                 c.execute(
                     "INSERT INTO events(ts, kind, data) VALUES(?,?,?)",
-                    (time.time(), kind, json.dumps(data or {}, ensure_ascii=False)),
+                    (now, kind, json.dumps(data or {}, ensure_ascii=False)),
                 )
+                _maybe_prune(c, now)
         finally:
             c.close()
