@@ -8,6 +8,10 @@ config/config.yaml
 # 云端令牌 —— 只存本机文件，绝不进仓库/网盘/聊天
 .tools/cloud_token.txt
 
+# 机器本地的云端同步信息（push/pull 脚本自动生成，含仓库地址与身份）
+config/cloud_remote.txt
+config/git_identity.txt
+
 # 打包产物
 dist/
 

@@ -14,7 +14,7 @@
 
 ## 新电脑完整恢复（按序执行，约 15 分钟）
 
-1. 从 Gitee 仓库页「克隆/下载 → 下载 ZIP」解压到任意目录（或对旧目录跑 `.\pull_from_cloud.ps1`）
+1. 从 GitHub/Gitee 仓库页「Code → Download ZIP」解压到任意目录（或对旧目录跑 `.\pull_from_cloud.ps1`）
 2. `.\setup.ps1 -Gpu`（建 venv + 自动装 cu121/cu128 依赖，无 N 卡自动 CPU）
 3. `.\download_models.ps1`（人脸 37MB + SenseVoice 937MB，断点可续）
 4. `.\start.ps1` → 浏览器配置模型接入页填 API Key（DPAPI 绑机，每台机器各填一次）

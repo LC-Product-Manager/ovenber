@@ -1,8 +1,10 @@
 ﻿# ============================================================
 # 小桌 Agent · 推送到云端（把本机代码改动同步到 Gitee/GitHub 私有仓库）
 # 用法： .\push_to_cloud.ps1                          # 常规：提交全部改动并推送
-#        .\push_to_cloud.ps1 -Url https://gitee.com/用户名/xiaozhuo-agent.git   # 首次（记忆仓库地址）
-# 前提：把令牌保存在 .tools\cloud_token.txt（新建文本文件，内容只有令牌一行）
+#        .\push_to_cloud.ps1 -Url https://github.com/用户名/仓库名.git    # 首次（记忆仓库地址）
+# 前提：令牌保存在 .tools\cloud_token.txt —— 单行令牌；或两行：第一行用户名、第二行令牌
+#       GitHub：Settings → Developer settings → Personal access tokens（勾选 repo，Classic 或 fine-grained均可）
+#       Gitee：设置 → 私人令牌（勾选 projects）
 # 安全：令牌只从本机文件读取，不进命令行参数、不进日志、不进仓库
 # ============================================================
 param([string]$Url = "", [string]$Message = "")
@@ -42,9 +44,10 @@ $git = _ensure_git
 $tokFile = '.tools\cloud_token.txt'
 if (-not (Test-Path $tokFile)) {
     Write-Host "未找到令牌文件，3 步创建后重跑：" -ForegroundColor Yellow
-    Write-Host "  1) Gitee → 设置 → 私人令牌 → 生成（勾选 projects 权限）"
+    Write-Host "  1) GitHub：头像 → Settings → Developer settings → Personal access tokens → Generate（勾选 repo）"
+    Write-Host "     （Gitee 用户：设置 → 私人令牌 → 勾选 projects）"
     Write-Host "  2) 复制生成的令牌字符串"
-    Write-Host "  3) 运行：notepad .tools\cloud_token.txt  粘贴令牌（一行）并保存"
+    Write-Host "  3) notepad .tools\cloud_token.txt 粘贴：推荐两行——第一行 GitHub 用户名、第二行令牌（单行仅令牌也可）"
     throw "令牌文件缺失：.tools\cloud_token.txt"
 }
 
@@ -55,7 +58,7 @@ if ($Url) {
 } elseif (Test-Path $remoteFile) {
     $Url = (Get-Content $remoteFile -Raw).Trim()
 } else {
-    throw "首次使用请带仓库地址：.\push_to_cloud.ps1 -Url https://gitee.com/你的用户名/xiaozhuo-agent.git"
+    throw "首次使用请带仓库地址：.\push_to_cloud.ps1 -Url https://github.com/你的用户名/仓库名.git"
 }
 
 # ---------- git 本地身份（仅本仓库生效，首次自动生成，可手改） ----------
@@ -101,7 +104,7 @@ if ($status) {
 Write-Host "推送到 $Url ..."
 & $git @gitArgs push -u origin main
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "推送失败 —— 检查仓库地址 / 令牌有效性（gitee 令牌页可重置）/ 网络" -ForegroundColor Yellow
+    Write-Host "推送失败 —— 检查仓库地址 / 令牌有效性（GitHub PAT 或 Gitee 私人令牌页可重置后更新 cloud_token.txt）/ 网络" -ForegroundColor Yellow
     throw "push 失败"
 }
 Write-Host "✓ 已同步到云端" -ForegroundColor Green
