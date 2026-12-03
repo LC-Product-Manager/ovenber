@@ -207,35 +207,189 @@ def _now():
 
 
 # ============================================================
-# 4) weather：免费公开接口 wttr.in 的 JSON（免Key）
-#    说明：查询功能属正常工具；数据仅供参考
+# 4) weather：官方 nmc.cn 主源（~120ms）+ wttr.in 备用，并发竞速
+#    内置 2522 城市/区县站号表（nmc_cities.json，由 nmc.cn/rest/province
+#    全量生成 2026-12，覆盖全国地市县）；30 分钟缓存；总体时限 ≤4.6s
 # ============================================================
 
-def _tool_weather(city: str = "泸州") -> dict:
+import time
+
+_W_TTL = 1800          # 缓存 30 分钟
+_W_CACHE: dict = {}    # {小写城市: {ts, value}}
+_NMC_BASE = "http://www.nmc.cn"
+_NMC_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+    "Referer": _NMC_BASE + "/",
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+}
+_NMC_CITY_TABLE = None
+
+
+def _nmc_cities() -> dict:
+    global _NMC_CITY_TABLE
+    if _NMC_CITY_TABLE is None:
+        p = Path(__file__).with_name("nmc_cities.json")
+        try:
+            _NMC_CITY_TABLE = json.loads(p.read_text("utf-8"))
+        except Exception:
+            _NMC_CITY_TABLE = {}
+    return _NMC_CITY_TABLE
+
+
+def _resolve_nmc(city: str):
+    """城市名 → nmc 站号；精确 → 剥后缀 → 包含（取最短键）。得 None 则不在表。"""
+    t = _nmc_cities()
+    c = (city or "").strip()
+    if not c:
+        return None, None
+    hit = t.get(c)
+    if hit:
+        return hit, c
+    for suf in ("市", "县", "区", "盟", "旗", "自治州", "地区"):
+        if c.endswith(suf) and len(c) > len(suf):
+            hit = t.get(c[: -len(suf)])
+            if hit:
+                return hit, c[: -len(suf)]
+    cand = [k for k in t if c in k or k in c]
+    if cand:
+        k = min(cand, key=len)
+        return t[k], k
+    return None, None
+
+
+def _nz(v):
+    """nmc 哨兵遮蔽：9999 / \"-\" / 空均视为缺省，返回 None。"""
+    if v is None or v == "" or v == "-" or v == "9999":
+        return None
+    try:
+        f = float(v)
+        return None if f >= 9000 else f
+    except (TypeError, ValueError):
+        return v
+
+
+def _fmt_nmc(j: dict, city: str) -> str:
+    w = j.get("weather") or {}
+    wind = j.get("wind") or {}
+    sun = j.get("sunriseSunset") or {}
+    parts = []
+    temp, feel = _nz(w.get("temperature")), _nz(w.get("feelst"))
+    hum, rain = _nz(w.get("humidity")), _nz(w.get("rain"))
+    if temp is not None:
+        s = f"气温 {temp:g}℃"
+        if feel is not None:
+            s += f"（体感 {feel:g}℃）"
+        parts.append(s)
+    if hum is not None:
+        parts.append(f"湿度 {hum:g}%")
+    direct, power, speed = wind.get("direct"), wind.get("power"), _nz(wind.get("speed"))
+    if direct and "9999" not in str(direct):
+        ws = f"{direct}"
+        if power and "9999" not in str(power):
+            ws += f"·{power}"
+        if speed is not None:
+            ws += f" {speed:g}m/s"
+        parts.append(ws)
+    if rain is not None:
+        parts.append("无降水" if rain == 0 else f"降水量 {rain:g}mm")
+    sr, ss = sun.get("sunrise"), sun.get("sunset")
+    if sr and "9999" not in str(sr):
+        parts.append(f"日出 {str(sr)[-5:]} / 日落 {str(ss)[-5:]}")
+    pub = j.get("publish_time") or ""
+    stat = (j.get("station") or {}).get("city") or city
+    body = "，".join(parts) if parts else "实况字段暂缺"
+    note = "。该站未上报天气现象文字（晴/雨）与气压，未编造" if _nz(w.get("info")) is None else ""
+    return f"{stat}（nmc 实况，{pub}）：{body}{note}"
+
+
+def _fetch_nmc(code: str, city: str):
+    import requests as rq
+
+    try:
+        r = rq.get(_NMC_BASE + "/rest/real/" + code, headers=_NMC_HEADERS, timeout=3)
+        if r.status_code != 200:
+            return {"ok": False, "error": f"nmc 返回 {r.status_code}"}
+        j = r.json()
+        if not (j.get("weather") or {}).get("temperature"):
+            return {"ok": False, "error": "nmc 实况为空"}
+        return {"ok": True, "result": _fmt_nmc(j, city), "source": "nmc"}
+    except Exception as e:
+        return {"ok": False, "error": f"nmc 不可达: {type(e).__name__}"}
+
+
+def _fetch_wttr(city: str):
     import requests as rq
 
     try:
         r = rq.get(
             f"https://wttr.in/{city}?format=j1&lang=zh",
-            timeout=10,
+            timeout=4.2,
             headers={"User-Agent": "xiaozhuo-agent"},
         )
         if r.status_code != 200:
-            return {"ok": False, "error": f"天气服务返回 {r.status_code}"}
+            return {"ok": False, "error": f"wttr.in 返回 {r.status_code}"}
         j = r.json()
         cur = j.get("current_condition", [{}])[0]
         today = (j.get("weather") or [{}])[0]
+        desc = cur.get("lang_zh", [{}])[0].get("value") or cur.get("weatherDesc", [{}])[0].get("value", "")
         return {
             "ok": True,
+            "source": "wttr.in",
             "result": (
-                f"{city}：{cur.get('lang_zh', [{}])[0].get('value', cur.get('weatherDesc',[{}])[0].get('value',''))}，"
-                f"气温 {cur.get('temp_C')}°C（体感 {cur.get('FeelsLikeC')}°C），"
+                f"{city}（wttr.in）：{desc}，气温 {cur.get('temp_C')}℃（体感 {cur.get('FeelsLikeC')}℃），"
                 f"湿度 {cur.get('humidity')}%，风 {cur.get('windspeedKmph')}km/h；"
-                f"今日 {today.get('mintempC','')}~{today.get('maxtempC','')}°C"
+                f"今日 {today.get('mintempC', '')}~{today.get('maxtempC', '')}℃"
             ),
         }
     except Exception as e:
-        return {"ok": False, "error": f"天气服务不可达: {type(e).__name__}"}
+        return {"ok": False, "error": f"wttr.in 不可达: {type(e).__name__}"}
+
+
+def _tool_weather(city: str = "泸州") -> dict:
+    """并发竞速：nmc（有站号表才出赛）vs wttr.in，谁先成功用谁；30 分钟缓存。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    key = (city or "泸州").strip()
+    ck = key.lower()
+    hit = _W_CACHE.get(ck)
+    if hit and _now() - hit["ts"] < _W_TTL:
+        out = dict(hit["value"])
+        out["cached"] = True
+        return out
+
+    code, norm = _resolve_nmc(key)
+    results, errors = [], []
+    ex = ThreadPoolExecutor(2)
+    try:
+        futs = []
+        if code:
+            futs.append(ex.submit(_fetch_nmc, code, norm or key))
+        else:
+            errors.append(f"「{key}」不在 2522 城市站号表")
+        futs.append(ex.submit(_fetch_wttr, key))
+        for fut in as_completed(futs, timeout=4.6):
+            try:
+                v = fut.result()
+            except Exception as e:
+                errors.append(f"{type(e).__name__}")
+                continue
+            if v.get("ok"):
+                results.append(v)
+                break   # 首个成功即离场，不等慢源
+            errors.append(v.get("error", ""))
+    except Exception:
+        errors.append("总超时 4.6s")
+    finally:
+        ex.shutdown(wait=False)   # 残余线程后台自然结束，不阻塞返回
+
+    if results:
+        v = results[0]
+        v["city"] = key
+        _W_CACHE[ck] = {"ts": _now(), "value": dict(v)}
+        if len(_W_CACHE) > 200:  # 防涨
+            _W_CACHE.pop(next(iter(_W_CACHE)))
+        return v
+    return {"ok": False, "error": f"天气源均不可用（{'; '.join(e for e in errors if e)}）。稍后再试，或换个城市名"}
 
 
 # ============================================================
@@ -528,8 +682,8 @@ register(
     _tool_find_person,
 )
 register(
-    "weather", "查询城市天气（公开接口，无需密钥）",
-    {"city": "城市名，默认泸州"},
+    "weather", "查询城市实况天气（nmc 官方站 2522 城市毫秒级，wttr.in 兜底，免密钥）",
+    {"city": "城市名，支持市/县/区全称或简称，默认泸州"},
     _tool_weather,
 )
 register(
