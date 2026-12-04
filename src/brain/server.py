@@ -70,6 +70,14 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         db.log_event("skills_boot_failed", {"e": f"{type(e).__name__}: {e}"[:160]})
 
+    # 任务监控线程（60s 心跳：停滞检测 + 主动 TTS 提醒）+ 记上次未播报的任务结论
+    try:
+        from src.brain import task_manager
+
+        task_manager.wake_monitor()
+    except Exception as e:
+        db.log_event("task_monitor_failed", {"e": f"{type(e).__name__}: {e}"[:160]})
+
     yield
     try:
         from src.brain import mcp_client

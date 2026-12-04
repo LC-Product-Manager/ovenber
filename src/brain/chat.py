@@ -38,7 +38,14 @@ SYSTEM_PROMPT = (
     "（比如：你给我个链接我来下载 / 我去网上搜但需要先配 Key / 你自己放文件进来），不要自作主张去干没授权的事。\n"
     "3. 同一个失败动作最多试一次就停，再试必须换思路并先说明；绝不原地反复调用同一个工具。\n"
     "4. 联网下载、安装、花钱这类新动作，先征得用户同意再执行，做完主动汇报结果。\n"
-    "5. 工具返回 error 时，把里面的话转述给用户（error 文本常自带下一步建议），不要吞掉。"
+    "5. 工具返回 error 时，把里面的话转述给用户（error 文本常自带下一步建议），不要吞掉。\n"
+    "6. 多步骤/费时任务（下载、搜索、批量操作、多工具组合）不直接动手，走任务流：\n"
+    "   a) 先判断能力→调 task_start 登记（能做给分步方案；有缺口讲解决选项；做不了讲原因和替代路）；\n"
+    "   b) 把方案讲给用户等确认，他确认才 task_confirm 后开始执行；\n"
+    "   c) 执行中每完成一步调 task_progress；用户问进度就 task_status 查了再答；\n"
+    "   d) 结束必调 task_finish（成败都要），系统会语音提醒用户；\n"
+    "   e) 防死循环：同参数重复调用被拦截、单任务 25 次调用封顶——被困就总结现状向用户求助，绝不硬埋头重试。\n"
+    "   单步小请求（放首已有的歌/查天气/开个应用）不走任务流。"
 )
 
 # —— Agent 工具协议（Step 4）：模型无关，deepseek-reasoner 也能用 ——
@@ -287,9 +294,12 @@ class ChatTurn:
             + [{"role": "user", "content": self.user_text}]
         )
 
-        # —— 工具循环（最多 2 轮：调用→回填→总结）——
+        # —— 工具循环（常规轮最多 3；任务执行中放宽到 15 —— 有预算与重复拦截兑底）——
+        from src.brain import task_manager as _tm
+
+        max_rounds = 15 if _tm.is_executing() else 3
         round_n = 0
-        while round_n < 3:
+        while round_n < max_rounds:
             round_n += 1
             q: "queue.Queue[tuple]" = queue.Queue()
             th = threading.Thread(target=self._llm_worker, args=(q,), daemon=True)
@@ -328,13 +338,20 @@ class ChatTurn:
 
             # 执行并记录工具气泡
             results = []
+            from src.brain import task_manager as _tm2
+
             for c in calls:
                 tn = (c.get("tool") or "").strip()
                 ar = c.get("args") or {}
                 _log_add(
                     "tool", f"🔧 {tn}({json.dumps(ar, ensure_ascii=False)[:80]})", self.source, "",
                 )
-                r = call_tool(tn, ar)
+                # 任务态防死循环：同参数重复/超预算直接拦截（不执行，省 token）
+                block = _tm2.on_tool_call(tn, ar)
+                if block:
+                    r = {"ok": False, "error": block}
+                else:
+                    r = call_tool(tn, ar)
                 ok = bool(r.get("_ok", r.get("ok")))
                 _log_add(
                     "tool_result",
@@ -344,10 +361,15 @@ class ChatTurn:
                 results.append({"tool": tn, "ok": ok, "data": {k: v for k, v in r.items() if k not in ("_ok",)}})
                 self.tools_used.append({"tool": tn, "ok": ok})
 
-            # 回填 tool 结果，让 LLM 总结（或继续链式 preview→execute 的下一轮）
+            # 回填 tool 结果（附带任务监控通知：停滞/超预算），让 LLM 总结或继续
+            from src.brain.task_manager import pending_notice as _pn
+
+            _notice_txt = _pn() or ""
             self.messages = self.messages + [
                 {"role": "assistant", "content": self.full_reply or "（已调用工具）"},
-                {"role": "user", "content": "[tool_result] " + json.dumps(results, ensure_ascii=False)[:6000] + "\n请用不超过三句自然语总结给用户；若预览含 token，向用户复述结果并请求确认，绝不要自行执行。"},
+                {"role": "user", "content": "[tool_result] " + json.dumps(results, ensure_ascii=False)[:6000]
+                          + (f"\n{_notice_txt}" if _notice_txt else "")
+                          + "\n请用不超过三句自然语总结给用户；若预览含 token，向用户复述结果并请求确认，绝不要自行执行。"},
             ]
             self.full_reply = ""
 
