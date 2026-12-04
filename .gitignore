@@ -39,3 +39,7 @@ __pycache__/
 *.pid
 .DS_Store
 Thumbs.db
+
+music/*.mp3
+music/*.flac
+music/*.wav
