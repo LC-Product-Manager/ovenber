@@ -15,6 +15,8 @@ from pathlib import Path
 
 from src.brain import db
 from src.brain.tools.registry import call_tool, issue_token, register, spend_token
+
+import src.brain.tools.open_app  # noqa: F401  自装工具（2026-12-04）：链式触发其注册
 from src.common.paths import PROJECT_ROOT
 
 MUSIC_DIRS = [PROJECT_ROOT / "music", Path.home() / "Music"]
