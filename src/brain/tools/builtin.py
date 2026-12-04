@@ -67,7 +67,12 @@ def _tool_play_music(query: str = "", action: str = "play", shuffle: bool = Fals
 
     songs = _scan_music()
     if not songs:
-        return {"ok": False, "error": "曲库是空的 —— 把歌曲文件放进项目 music/ 文件夹（支持 mp3/flac/wav），或系统「音乐」文件夹"}
+        return {"ok": False, "error": (
+            "曲库是空的（music/ 里 0 首歌）。不要反复找，直接向用户如实汇报，并给他选项："
+            "① 用户给一个音乐直链（mp3/flac/wav），你调 download_file 帮他下载到 music/ 后再播；"
+            "② 用户自己拷文件进 music/；"
+            "③ 联网找歌需要搜索 Key（管理窗口「模型接入」页配博查），还没配就如实说。"
+        )}
     if action == "list":
         names = [s["rel"] for s in songs[:30]]
         return {"ok": True, "result": json.dumps({"count": len(songs), "sample": names}, ensure_ascii=False)}
@@ -79,7 +84,12 @@ def _tool_play_music(query: str = "", action: str = "play", shuffle: bool = Fals
         q = query.strip().lower()
         hits = [s for s in songs if q and (q in s["name"].lower() or q in s["rel"].lower())]
         if not hits:
-            return {"ok": False, "error": f"没找到匹配「{query}」的歌。曲库共 {len(songs)} 首，说 \"看看曲库\" 列给你"}
+            return {"ok": False, "error": (
+                f"没找到匹配「{query}」的歌（曲库共 {len(songs)} 首）。向用户如实汇报并给选项："
+                "① 用户给个该歌的直链，你调 download_file 下载到 music/ 再播；"
+                "② 说「看看曲库」列现有歌名；"
+                "③ 联网搜歌需搜索 Key（还没配要如实说）。不要自己反复换关键词瞎找。"
+            )}
         song = random.choice(hits) if shuffle else hits[0]
     else:
         song = random.choice(songs) if shuffle else songs[0]
@@ -885,7 +895,77 @@ def _to_recycle_bin(path_str: str) -> bool:
 
 
 # ============================================================
-# 注册（模块导入即注册，chat.py import 时生效）
+# 6b) download_file —— 用户授权的网络下载（任务闭环的执行手段）
+#     安全：仅 http(s)；扩展名白名单（拒绝可执行/脚本）；≤200MB 流式；
+#           重名不覆盖；默认存 ~/Downloads/xiaozhuo/
+# ============================================================
+
+_DL_EXT_OK = {".mp3", ".flac", ".wav", ".m4a", ".ogg", ".jpg", ".jpeg", ".png",
+              ".gif", ".webp", ".pdf", ".txt", ".md", ".csv", ".json", ".zip", ".7z", ".rar"}
+_DL_MAX = 200 * 1024 * 1024
+
+
+def _tool_download_file(url: str = "", dest_dir: str = "", filename: str = "") -> dict:
+    """用户明确要求下载某个链接时用（如：给直链下歌到曲库）。"""
+    import requests as rq
+
+    url = (url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return {"ok": False, "error": "只支持 http/https 链接，把完整链接发给我"}
+    name = (filename or url.split("?")[0].rstrip("/").rsplit("/", 1)[-1] or "download.bin").strip()
+    ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+    if ext not in _DL_EXT_OK:
+        return {"ok": False, "error": (
+            f"「{ext or name}」不在可下载格式里（支持音乐/图片/文档/压缩包等常规格式；"
+            "exe/msi 可执行文件不代下，怕病毒，建议你手动去官网下载）"
+        )}
+    dd = (dest_dir or "").strip()
+    if dd in ("music", "music/", "曲库"):
+        from src.common.paths import PROJECT_ROOT
+
+        d = PROJECT_ROOT / "music"
+    else:
+        d = Path((dd or "~/Downloads/xiaozhuo").replace("\\", "/")).expanduser()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        return {"ok": False, "error": f"目标目录建不了: {e}"}
+    # 重名不覆盖
+    final = d / name
+    i = 1
+    while final.exists():
+        final = d / f"{Path(name).stem}({i}){Path(name).suffix}"
+        i += 1
+    try:
+        with rq.get(url, stream=True, timeout=(10, 30),
+                    headers={"User-Agent": "xiaozhuo-agent"}, allow_redirects=True) as r:
+            if r.status_code != 200:
+                return {"ok": False, "error": f"下载失败：服务器返回 {r.status_code}"}
+            size = 0
+            with open(final, "wb") as f:
+                for chunk in r.iter_content(1024 * 256):
+                    size += len(chunk)
+                    if size > _DL_MAX:
+                        f.close()
+                        final.unlink(missing_ok=True)
+                        return {"ok": False, "error": "超过 200MB 上限，已中止"}
+                    f.write(chunk)
+    except Exception as e:
+        final.unlink(missing_ok=True)
+        return {"ok": False, "error": f"下载失败: {type(e).__name__}（检查链接能不能直接打开）"}
+    db.log_event("downloaded_file", {"name": final.name, "mb": size // 1048576, "to": str(d)})
+    return {"ok": True, "result": f"已下载「{final.name}」（{size // 1048576}MB）到 {final.parent}，可以直接用了"}
+
+
+register(
+    "download_file", "下载网络文件到本机（用户明确要求时用，比如给直链下载音乐到曲库 music/、下载图片文档）。常规格式白名单内、≤200MB、重名不覆盖；exe 可执行文件不代下",
+    {"url": "完整直链 http(s)", "dest_dir": "保存目录（音乐传 music/，默认 ~/Downloads/xiaozhuo/）", "filename": "文件名，可空=取链接尾段"},
+    _tool_download_file, dangerous=False,
+)
+
+
+# ============================================================
+# 7) 注册（模块导入即注册，chat.py import 时生效）
 # ============================================================
 
 register(
