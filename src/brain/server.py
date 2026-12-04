@@ -51,7 +51,32 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         db.log_event("code_startup_error", {"error": f"{type(e).__name__}: {e}"[:160]})
 
+    # MCP 桥接（后台线程：服务器握手慢时不拖累健康检查）+ 技能注册
+    def _mcp_boot():
+        try:
+            from src.brain import mcp_client
+
+            summary = mcp_client.startup()
+            db.log_event("mcp_boot", {"summary": summary})
+        except Exception as e:
+            db.log_event("mcp_boot_failed", {"e": f"{type(e).__name__}: {e}"[:160]})
+
+    threading.Thread(target=_mcp_boot, daemon=True).start()
+    try:
+        from src.brain import skills
+
+        skills.register_tools()
+        db.log_event("skills_boot", {"n": len(skills.catalog())})
+    except Exception as e:
+        db.log_event("skills_boot_failed", {"e": f"{type(e).__name__}: {e}"[:160]})
+
     yield
+    try:
+        from src.brain import mcp_client
+
+        mcp_client.shutdown()
+    except Exception:
+        pass
     db.log_event("brain_stop", {})
 
 

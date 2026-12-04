@@ -260,8 +260,15 @@ class ChatTurn:
             ) + "\n"
         except Exception:
             _spec_txt = ""
+        # 技能目录（Phase 8：常驻只挂名字+触发场景，正文走 load_skill 工具按需取）
+        try:
+            from src.brain import skills
+
+            _skill_txt = skills.prompt_block()
+        except Exception:
+            _skill_txt = ""
         self.messages = (
-            [{"role": "system", "content": SYSTEM_PROMPT + TOOL_PROMPT + _spec_txt + (" " + ident if ident else "") + profile_hint + code_report}]
+            [{"role": "system", "content": SYSTEM_PROMPT + TOOL_PROMPT + _spec_txt + _skill_txt + (" " + ident if ident else "") + profile_hint + code_report}]
             + [
                 {
                     "role": ("user" if h["role"] in ("tool", "tool_result") else h["role"]),

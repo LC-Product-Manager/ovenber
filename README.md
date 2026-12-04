@@ -39,4 +39,16 @@
 - 重启生效：写盘只是落文件，需 restart 重启服务才真正生效
 - 回滚：改动不满意可随时 rollback，撤销最近一次修改
 
+## MCP 服务器（config/mcp.json）
+
+- 在 `config/mcp.json` 的 mcpServers 里加条目（`command/args/env`，与主流格式兼容），`enabled: true` 后重启服务
+- 其工具自动桥接进小桌工具表（命名 `mcp_<服务器>_<工具>`），对话里直接说就能调
+- 状态与连接情况在管理窗口「模型接入」页底部查看；预置 echo-test（自检）、filesystem、博查示例
+
+## 技能（skills/）
+
+- 每个技能一个文件夹：`skills/<名字>/SKILL.md`（front-matter 写 name/description/trigger，正文写执行指令）
+- 小桌对话时目录常驻提示，匹配到触发场景自动调 load_skill 取回正文照办
+- 启停开关在「模型接入」页底部；技能随源码进云端
+
 > AI生成

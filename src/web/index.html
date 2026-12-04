@@ -317,6 +317,18 @@ textarea{resize:vertical;min-height:64px}
     </div>
     <div class="note" id="keyNote"></div>
   </div>
+  <div class="panel">
+    <h2>MCP 服务器</h2>
+    <div class="desc">MCP（Model Context Protocol）标准化外部工具服务器：在 <b>config/mcp.json</b> 里填好命令行（与主流 mcpServers 格式兼容）并把 enabled 改 true，重启后其工具会自动桥接进小桌工具表（名字前缀 mcp_）。修改配置后需重启服务生效。</div>
+    <div id="mcpList" class="loading">读取中…</div>
+    <div class="note">示例已预置：echo-test（自检用）、filesystem、博查搜索（需填 Key）。</div>
+  </div>
+  <div class="panel">
+    <h2>技能（skills/）</h2>
+    <div class="desc">每个技能是 skills/<名字>/SKILL.md（front-matter 写触发场景，正文写执行指令）。目录常驻对话提示，小桌匹配到场景后自己调 load_skill 取回正文照办；开关只存本机。</div>
+    <div id="skillList" class="loading">读取中…</div>
+    <div class="note">新建技能：建文件夹 + 写 SKILL.md 保存即入列；删除同理。</div>
+  </div>
 </section>
 
 <!-- ===== 安全授权 ===== -->
@@ -708,6 +720,47 @@ $('#guardEnabled').onchange = async ev=>{
        toast(ev.target.checked?'值守已启用':'值守已暂停'); loadGuards(); }
   catch(e){ toast(e.message,'err'); ev.target.checked = !ev.target.checked; }
 };
+/* ---------- MCP / 技能 ---------- */
+async function loadMcpSkills(){
+  try{
+    const m = await req('/api/mcp');
+    const sv = m.servers || {};
+    const box = $('#mcpList');
+    const names = Object.keys(sv);
+    if (!names.length){
+      box.innerHTML = '<div class="loading" style="padding:8px 0">还没有配置。去 config/mcp.json 加一个 mcpServers 条目。</div>';
+    } else {
+      box.innerHTML = names.map(n=>{
+        const s = sv[n];
+        const tag = s.enabled ? (s.alive ? '<span class="tag green">已连接</span>' : '<span class="tag amber">未连接</span>') : '<span class="tag gray">未启用</span>';
+        const tools = (s.tools||[]).map(t=>`<span class="tag cyan" style="margin:2px 4px 2px 0">mcp_${n}_${t.name}</span>`).join('');
+        return `<div class="al-item" style="border-left-color:${s.alive?'var(--ok)':'var(--line)'}">
+          <span class="al-t">${n}</span><b>${s.command||''}</b>${tag}
+          <span style="color:var(--sub);font-size:12px;flex:1">${s.error? '⚠ '+s.error : ''}</span></div>
+          ${tools?'<div style="margin:-4px 0 8px 14px">'+tools+'</div>':''}`;
+      }).join('');
+    }
+  }catch(e){ $('#mcpList').textContent = '读取失败：'+e.message; }
+  try{
+    const s = await req('/api/skills');
+    const box = $('#skillList');
+    const list = s.skills || [];
+    box.innerHTML = list.length ? list.map(k=>`
+      <div class="al-item" style="border-left-color:${k.enabled?'var(--acc)':'var(--line)'}">
+        <b>${k.name}</b>
+        <span class="tag ${k.enabled?'green':'gray'}">${k.enabled?'已启用':'已停用'}</span>
+        <span style="color:var(--sub);font-size:12px;flex:1">${k.trigger||k.description||''}</span>
+        <label style="cursor:pointer"><input type="checkbox" ${k.enabled?'checked':''} onchange="toggleSkill('${k.name}', this)"> 启用</label>
+      </div>`).join('')
+      : '<div class="loading" style="padding:8px 0">skills/ 目录还没有技能，可参照 skills/README.md 新建。</div>';
+  }catch(e){ $('#skillList').textContent = '读取失败：'+e.message; }
+}
+async function toggleSkill(name, ev){
+  try{ await req('/api/skills/toggle', {method:'PUT', body: JSON.stringify({name, enabled: ev.checked})});
+       toast(ev.checked?'技能已启用':'技能已停用'); }
+  catch(e){ toast(e.message,'err'); ev.checked = !ev.checked; }
+}
+
 $('#guardVoice').onchange = async ev=>{
   try{ await req('/api/guard',{method:'PUT',body:JSON.stringify({voice_alert: ev.target.checked})});
        toast(ev.target.checked?'告警将语音播报':'告警只记录不发声'); loadGuards(); }
@@ -1169,10 +1222,11 @@ async function saveKeys(){
 }
 
 /* ---------- 启动 ---------- */
-  renderPresets(); loadProviders(); loadSecurity(); loadGuards(); loadStatus(); loadIdentities(); loadChat(); loadKeys(); loadCode();
+  renderPresets(); loadProviders(); loadSecurity(); loadGuards(); loadStatus(); loadIdentities(); loadChat(); loadKeys(); loadCode(); loadMcpSkills();
   setInterval(loadStatus, 3000);
   setInterval(loadGuards, 5000);
   setInterval(loadCode, 8000);
+  setInterval(loadMcpSkills, 15000);
 setInterval(renderVision, 1500); renderVision();
 setInterval(loadChat, 1200);
 </script>

@@ -783,3 +783,29 @@ def guard_put(b: GuardBody):
         raise HTTPException(400, "mode 取值 home|away|night")
     g = _guard.configure(mode=b.mode, enabled=b.enabled, voice_alert=b.voice_alert)
     return {"ok": True, **g}
+
+
+# ---------- MCP / 技能（Phase 1 · Step 8） ----------
+
+from src.brain import mcp_client as _mcp  # noqa: E402
+from src.brain import skills as _skills  # noqa: E402
+
+
+@router.get("/api/mcp")
+def mcp_state():
+    return _mcp.state()
+
+
+class SkillToggleBody(BaseModel):
+    name: str
+    enabled: bool
+
+
+@router.get("/api/skills")
+def skills_state():
+    return _skills.state()
+
+
+@router.put("/api/skills/toggle")
+def skills_toggle(b: SkillToggleBody):
+    return _skills.set_enabled(b.name, b.enabled)
