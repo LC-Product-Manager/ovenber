@@ -120,8 +120,8 @@ def _rollback_preview(target: str = "") -> dict:
     r = _run(["log", "--format=%h|%ad|%s", "--date=format:%m-%d %H:%M", "-1", target])
     if not r["ok"]:
         return {"ok": False, "error": f"没有「{target}」这个快照（hash 要来自 git log）"}
-    # 统计从 HEAD 回到 target 会跨越多少提交、涉及多少文件
-    cnt = _run(["rev-list", "--count", f"HEAD..{target}"])
+    # 统计回退将跨越多少提交、涉及多少文件（target 之后 → HEAD）
+    cnt = _run(["rev-list", "--count", f"{target}..HEAD"])
     between = _run(["diff", "--stat", target, "HEAD"])
     n_files = between["out"].split("\n")[-1] if between["out"] else ""
     digest = f"rollback:{target}"
