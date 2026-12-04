@@ -40,6 +40,17 @@ async def lifespan(app: FastAPI):
             db.log_event("asr_warm_failed", {"error": str(e)[:120]})
 
     threading.Thread(target=_warm, daemon=True).start()
+
+    # 自我修改：重启归来时的收尾（把 restarting 置 completed / 汇报文本备好）
+    try:
+        from src.brain import code_task
+
+        report = code_task.startup_check()
+        if report:
+            db.log_event("code_startup_report", {"text": report[:200]})
+    except Exception as e:
+        db.log_event("code_startup_error", {"error": f"{type(e).__name__}: {e}"[:160]})
+
     yield
     db.log_event("brain_stop", {})
 

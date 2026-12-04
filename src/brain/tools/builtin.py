@@ -534,6 +534,84 @@ def _tool_check_stranger() -> dict:
 
 
 # ============================================================
+# 4d) code_edit —— 自我修改工作台入口（授权→预览→确认写盘→同意重启→回滚）
+# ============================================================
+
+def _tool_code_edit(phase: str = "status", summary: str = "", ops: list | None = None, token: str = "", path: str = "") -> dict:
+    """
+    phase:
+      status          查看授权开关与最近任务（含等待确认/等待重启的任务）
+      read            读一个白名单文件的当前内容（构造 find 锚点用，返回原文）
+      preview         提交修改清单，返回改动预览+预览令牌（需管理页开启授权）
+      execute         用户明确同意后，带令牌写盘；返回重启令牌，停在“等重启”
+      restart         用户同意重启后，带重启令牌调度重启
+      decline_restart 用户说先不重启
+      rollback        回滚最近一次已写盘的修改
+    """
+    from src.brain import code_task
+
+    ph = (phase or "status").strip().lower()
+    if ph == "read":
+        r = code_task.read_file(path or "")
+        if not r.get("ok"):
+            return r
+        content = r["content"]
+        if len(content) > 5200:
+            # 头 60% + 尾 40% 拼接：改文件末尾时 LLM 也看得到结尾锚点
+            head, tail = content[:3100], content[-1900:]
+            content = head + "\n…（中间段落省略…）\n" + tail
+            note = "文件较长，中间段落已省略；find 锚点必须取自本回复可见部分"
+        else:
+            note = "find 锚点必须逐字取自本回复"
+        return {"ok": True, "result": content, "note": f"{r['path']}（{r['bytes']} 字节）。{note}"}
+    if ph == "preview":
+        return code_task.preview(summary or "", ops or [])
+    if ph == "execute":
+        return code_task.execute(token or "")
+    if ph == "restart":
+        return code_task.restart(token or "")
+    if ph == "decline_restart":
+        return code_task.decline_restart()
+    if ph == "rollback":
+        return code_task.rollback_latest()
+    if ph == "status":
+        st = code_task.state()
+        # —— 意图自愈：有待办任务时主动交回对应令牌（LLM 偶发漏传参数，可同轮补正）——
+        if st["tasks"]:
+            t0 = st["tasks"][0]
+            if t0["status"] == "waiting_confirm":
+                tok = (code_task._TOKENS.get(t0["id"]) or {}).get("preview")
+                if tok:
+                    return {"ok": True, "result": (
+                        f"当前有待确认任务 {t0['id']}：{t0['summary'][:80]}。"
+                        f"确认令牌：{tok}。若用户已明确同意执行，用 phase=execute + 该令牌；"
+                        f"未同意就继续等用户表态，不要重复 preview，也不要把令牌念给用户。"
+                    )}
+            elif t0["status"] in ("waiting_restart", "paused_restart"):
+                tok = (code_task._TOKENS.get(t0["id"]) or {}).get("restart")
+                if tok:
+                    return {"ok": True, "result": (
+                        f"任务 {t0['id']} 已写盘（{t0['status_cn']}）。"
+                        f"重启令牌：{tok}。用户同意重启就 phase=restart + 该令牌；"
+                        f"用户说先不用就 phase=decline_restart（改动等下次重启自动生效）。"
+                    )}
+        cur = {
+            "授权": "开" if st["authorized"] else "关",
+            "最近任务": st["tasks"][0] if st["tasks"] else None,
+        }
+        if st.get("pending_report"):
+            return {"ok": True, "result": f"最近一次修改结果：{st['pending_report']}"}
+        t = cur["最近任务"]
+        if t:
+            return {"ok": True, "result": (
+                f"代码修改授权：{cur['授权']}。最近任务：{t['id']}（{t['status_cn']}）— {t['summary'][:80]}。"
+                f"涉及 {len(t.get('files', []))} 个文件。"
+            )}
+        return {"ok": True, "result": f"代码修改授权：{cur['授权']}。还没有任何修改任务。"}
+    return {"ok": False, "error": "phase 取值 status|preview|execute|restart|decline_restart|rollback"}
+
+
+# ============================================================
 # 5) organize_desktop —— dry-run / execute / undo
 # ============================================================
 
@@ -841,6 +919,15 @@ register(
     "check_stranger", "立即看当前镜头画面有没有陌生人（实时视线检查）。用户说「看看现在镜头里/现在家里有生人吗/帮我看看周围/当前画面」时必用",
     {},
     _tool_check_stranger,
+)
+register(
+    "code_edit", "修改小桌自己的代码（Phase7 自我修改）。流程固定：phase=preview 拿清单+令牌→复述给用户要确认→用户同意后 phase=execute+token 写盘→**必须单独问用户是否现在重启**，同意才 phase=restart+返回的重启令牌，用户说先不用则 phase=decline_restart。用户要求撤销时 phase=rollback。锚点 find 必须与当前文件逐字一致（含缩进），改前可先让我报状态或查文件。授权开关在管理窗口「编程」页。",
+    {"phase": "status|read|preview|execute|restart|decline_restart|rollback",
+     "summary": "本次修改目的（一句话）",
+     "ops": "改动列表 [{file, mode: replace|create, find, new, note?, replace_all?}]，find 为文件里逐字一致的锚点",
+     "token": "preview/execute/restart 阶段的令牌",
+     "path": "read 阶段要读的白名单文件路径"},
+    _tool_code_edit, dangerous=True,
 )
 register(
     "organize_desktop", "整理桌面/下载目录的文件（按类型归类到「整理」文件夹）。危险操作：必须先 phase=preview 获得token，用户确认后才能 phase=execute",

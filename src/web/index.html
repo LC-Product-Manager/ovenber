@@ -139,6 +139,32 @@ textarea{resize:vertical;min-height:64px}
 .al-item .al-lv{flex-shrink:0;font-weight:700}
 .al-item.alert{border-left-color:var(--err)} .al-item.alert .al-lv{color:var(--err)}
 .al-item.info{border-left-color:var(--acc2)} .al-item.info .al-lv{color:var(--acc2)}
+
+/* 编程工作台 */
+.codetop{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:12px 0 2px}
+.codetop .btn{background:var(--panel2);border:1px solid var(--line);color:var(--txt);border-radius:8px;
+  padding:7px 14px;cursor:pointer;font-family:inherit;font-size:13px}
+.codetop .btn:hover{border-color:var(--acc);color:var(--acc)}
+.codetop input[type=text]{background:var(--panel2);border:1px solid var(--line);color:var(--txt);border-radius:8px;
+  padding:7px 12px;font-size:13px;font-family:inherit;min-width:220px}
+.bigswitch{display:flex;gap:8px;align-items:center;font-size:13.5px;cursor:pointer;color:var(--txt)}
+.codepre{background:#050a14;border:1px solid var(--line);border-radius:10px;margin-top:10px;
+  padding:14px;font:12px/1.7 Consolas,"Courier New",monospace;color:#c9d8f2;
+  white-space:pre-wrap;word-break:break-all;max-height:460px;overflow:auto}
+.ctask{border:1px solid var(--line);border-radius:10px;margin-bottom:10px;background:var(--panel2);overflow:hidden}
+.ctask .ct-head{display:flex;gap:10px;align-items:center;padding:10px 14px;cursor:pointer;flex-wrap:wrap}
+.ctask .ct-head b{font-size:13px}
+.ctask .ct-sum{color:var(--sub);font-size:12px;flex:1;min-width:150px}
+.ct-body{border-top:1px solid var(--line);padding:10px 14px;display:none}
+.ctask.open .ct-body{display:block}
+.ct-steps{margin:6px 0 10px;padding-left:16px;color:var(--sub);font-size:12px;line-height:1.8}
+.ct-op{border:1px dashed #2a3a55;border-radius:8px;padding:10px 12px;margin-bottom:8px;font-size:12.5px}
+.ct-op .ct-op-file{color:var(--acc);font-weight:700}
+.ct-op pre{background:#050a14;border-radius:8px;margin-top:6px;padding:8px 10px;font:11.5px/1.6 Consolas,monospace;
+  color:#9db4d8;white-space:pre-wrap;word-break:break-all;max-height:180px;overflow:auto}
+.ct-op .del{color:var(--err);margin-bottom:4px} .ct-op .ins{color:var(--ok)}
+.btn-restart{background:linear-gradient(135deg,#ff8a4b,#ff6b6b);border:none;color:#fff;border-radius:8px;
+  padding:6px 12px;cursor:pointer;font-family:inherit;font-size:12.5px;font-weight:600}
 </style>
 </head>
 <body>
@@ -163,6 +189,7 @@ textarea{resize:vertical;min-height:64px}
   <button data-tab="security">安全授权</button>
   <button data-tab="identities">身份库</button>
   <button data-tab="guard">值守面板</button>
+  <button data-tab="code">编程</button>
 </nav>
 
 <main>
@@ -401,6 +428,29 @@ desktop.ini
     <h2>告警记录（最近 12 条）</h2>
     <div id="guardAlerts" class="loading">加载中…</div>
     <div class="note">红色 = 陌生人告警；蓝色 = 家人到家通知（仅外出模式）。</div>
+  </div>
+</section>
+
+<!-- ===== 编程 · 自我修改工作台 ===== -->
+<section id="tab-code">
+  <div class="panel">
+    <h2>编程工作台</h2>
+    <div class="desc">允许小桌在授权下修改自己的代码：预览清单 → 我确认写盘（自动备份）→ 我同意才重启 → 重启后主动汇报是否达成目标，失败自动回滚。</div>
+    <div class="lockline">⚠️ 授权开启时，对话里的改码请求才会被处理；命脉（common / 启动脚本 / 配置 / 数据库）永不可改。平时建议关闭。</div>
+    <div class="codetop">
+      <label class="bigswitch"><input type="checkbox" id="codeAuth"> 允许修改代码</label>
+      <span id="codeHint" style="color:var(--sub);font-size:12.5px">读取中…</span>
+    </div>
+    <div class="codetop" style="margin-top:6px">
+      <input id="filePath" placeholder="查看源文件：src/brain/guard.py 或 src/brain/chat.py" style="flex:1">
+      <button class="btn" onclick="loadCodeFile()">查看代码</button>
+    </div>
+    <pre id="codeView" class="codepre" style="display:none"></pre>
+  </div>
+  <div class="panel">
+    <h2>修改任务流</h2>
+    <div id="codeTasks" class="loading">加载中…</div>
+    <div class="note">点任务展开执行步骤与每处改动原文；“已写盘·等重启”的任务点【应用并重启】= 我同意重启。</div>
   </div>
 </section>
 
@@ -663,6 +713,109 @@ $('#guardVoice').onchange = async ev=>{
        toast(ev.target.checked?'告警将语音播报':'告警只记录不发声'); loadGuards(); }
   catch(e){ toast(e.message,'err'); ev.target.checked = !ev.target.checked; }
 };
+
+/* ---------- 编程工作台 ---------- */
+const CT_STATUS = {
+  waiting_confirm:['待确认','amber'], executing:['执行中','amber'],
+  waiting_restart:['已写盘·等重启','warn'], paused_restart:['已写盘·暂不重启','gray'],
+  restarting:['重启中','amber'], completed:['已生效','green'],
+  failed:['失败已回滚','red'], rolled_back:['已回滚','gray'], rejected:['已作废','gray'],
+};
+const openTasks = new Set();   // 展开的任务 id
+let codeDetailCache = {};
+
+async function loadCode(){
+  try{
+    const s = await req('/api/code/state');
+    $('#codeAuth').checked = !!s.authorized;
+    $('#codeAuth').disabled = false;
+    $('#codeHint').textContent = s.authorized
+      ? '已开启：小桌可对白名单文件发起修改（仍需你在对话里逐项确认+同意重启）'
+      : '关闭：所有改码请求会被拒绝';
+    const box = $('#codeTasks');
+    if (!(s.tasks||[]).length){
+      box.innerHTML = '<div class="loading" style="padding:12px 0">还没有修改任务。开启授权后对小桌说“给我改一下××”即可发起。</div>';
+      return;
+    }
+    box.innerHTML = s.tasks.map(t=>{
+      const [tag, cls] = CT_STATUS[t.status] || [t.status,'gray'];
+      const files = (t.files||[]).map(f=>`<span class="tag gray" style="margin-right:6px">${f.file}</span>`).join('');
+      const canRestart = (t.status==='waiting_restart'||t.status==='paused_restart')
+        ? `<button class="btn-restart" onclick="codeRestart('${t.id}')">应用并重启</button>` : '';
+      return `
+      <div class="ctask ${openTasks.has(t.id)?'open':''}" id="ct-${t.id}">
+        <div class="ct-head" onclick="toggleCTask('${t.id}')">
+          <b>${t.time}</b>
+          <span class="tag ${cls}">${tag}</span>
+          <span class="ct-sum">${t.summary || '（无说明）'}</span>
+          ${canRestart}
+        </div>
+        <div class="ct-body" id="ctbody-${t.id}">
+          <div>${files}</div>
+          <div class="ct-steps">${(t.steps||[]).map(x=>`· ${x}`).join('<br>') || '（无步骤）'}</div>
+          ${t.result?`<div style="font-size:12.5px;color:var(--sub)">结论：${t.result}</div>`:''}
+          <div id="ctops-${t.id}" class="loading" style="padding:6px 0;color:var(--sub);font-size:12px">改动原文加载中…</div>
+        </div>
+      </div>`;
+    }).join('');
+    // 展开的任务拉详情（find/new 原文）
+    for (const id of openTasks){ if (!codeDetailCache[id]) fillCodeOps(id); }
+  }catch(e){ $('#codeHint').textContent = '读取失败：'+e.message; }
+}
+function toggleCTask(id){
+  if (openTasks.has(id)) openTasks.delete(id);
+  else { openTasks.add(id); fillCodeOps(id); }
+  const el = document.getElementById('ct-'+id);
+  if (el) el.classList.toggle('open', openTasks.has(id));
+}
+async function fillCodeOps(id){
+  try{
+    if (codeDetailCache[id]){ renderCodeOps(id, codeDetailCache[id]); return; }
+    const d = await req('/api/code/task/'+encodeURIComponent(id));
+    codeDetailCache[id] = d; renderCodeOps(id, d);
+  }catch(e){
+    const el = document.getElementById('ctops-'+id);
+    if (el) el.textContent = '详情读取失败：'+e.message;
+  }
+}
+function renderCodeOps(id, d){
+  const el = document.getElementById('ctops-'+id);
+  if (!el) return;
+  el.innerHTML = (d.ops||[]).map(op=>`
+    <div class="ct-op">
+      <span class="ct-op-file">${op.file}</span>
+      <span class="tag gray">${op.mode==='create'?'新建文件':'锚点替换'}</span>
+      ${op.note?`<span style="color:var(--sub)"> ${op.note}</span>`:''}
+      ${op.mode==='replace'?`<div class="del">— 锚点（find，须逐字命中）</div><pre>${escapeHtml(op.find||'')}</pre>`:''}
+      <div class="ins">+ 新内容（new）</div><pre>${escapeHtml(op.new||'')}</pre>
+    </div>`).join('') || '（无）';
+}
+function escapeHtml(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+async function loadCodeFile(){
+  const p = $('#filePath').value.trim(); if (!p){ toast('先填文件路径','warn'); return; }
+  const v = $('#codeView');
+  try{
+    const d = await req('/api/code/file?path='+encodeURIComponent(p));
+    v.style.display = 'block';
+    v.textContent = d.content;
+  }catch(e){ v.style.display='block'; v.textContent = '✗ '+e.message; }
+}
+$('#codeAuth').onchange = async ev=>{
+  ev.target.disabled = true;
+  try{
+    await req('/api/code/auth', {method:'PUT', body: JSON.stringify({enabled: ev.target.checked})});
+    toast(ev.target.checked ? '已允许修改代码（记得平时关）' : '已关闭改码授权');
+  }catch(e){ toast(e.message,'err'); ev.target.checked = !ev.target.checked; }
+  loadCode();
+};
+async function codeRestart(id){
+  if (!confirm('同意重启服务应用改动？约十几秒不可用。')) return;
+  try{
+    await req('/api/code/restart', {method:'POST', body: JSON.stringify({task_id: id})});
+    toast('已调度重启，约 12 秒后执行');
+    setTimeout(loadCode, 3000); setTimeout(loadCode, 12000); setTimeout(loadCode, 30000);
+  }catch(e){ toast(e.message,'err'); }
+}
 
 /* ---------- 身份库：成员管理 + 注册流程 ---------- */
 let reg = { id: null, name: '', mode: null, stream: null, shots: 0, busy: false, pollTimer:null };
@@ -1016,9 +1169,10 @@ async function saveKeys(){
 }
 
 /* ---------- 启动 ---------- */
-  renderPresets(); loadProviders(); loadSecurity(); loadGuards(); loadStatus(); loadIdentities(); loadChat(); loadKeys();
+  renderPresets(); loadProviders(); loadSecurity(); loadGuards(); loadStatus(); loadIdentities(); loadChat(); loadKeys(); loadCode();
   setInterval(loadStatus, 3000);
   setInterval(loadGuards, 5000);
+  setInterval(loadCode, 8000);
 setInterval(renderVision, 1500); renderVision();
 setInterval(loadChat, 1200);
 </script>

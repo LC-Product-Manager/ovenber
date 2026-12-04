@@ -705,6 +705,51 @@ def vision_state():
     }
 
 
+# ---------- 自我修改工作台（Phase 1 · Step 7） ----------
+
+from src.brain import code_task as _code  # noqa: E402
+
+
+class CodeAuthBody(BaseModel):
+    enabled: bool
+
+
+class CodeRestartBody(BaseModel):
+    task_id: str
+
+
+@router.get("/api/code/state")
+def code_state():
+    return _code.state()
+
+
+@router.put("/api/code/auth")
+def code_auth(b: CodeAuthBody):
+    return _code.set_authorized(b.enabled)
+
+
+@router.get("/api/code/task/{task_id}")
+def code_task_detail(task_id: str):
+    d = _code.task_detail(task_id)
+    if not d:
+        raise HTTPException(404, "任务不存在")
+    return d
+
+
+@router.get("/api/code/file")
+def code_file(path: str = ""):
+    r = _code.read_file(path or "")
+    if not r.get("ok"):
+        raise HTTPException(400, r.get("error", "不可读"))
+    return r
+
+
+@router.post("/api/code/restart")
+def code_restart_ui(b: CodeRestartBody):
+    """管理页按钮=用户在界面上明确同意重启"""
+    return _code.restart_ui(b.task_id)
+
+
 # ---------- 值守（Phase 1 · Step 5 三模式状态机） ----------
 
 from src.brain import guard as _guard  # noqa: E402

@@ -36,16 +36,20 @@ SYSTEM_PROMPT = (
 
 # —— Agent 工具协议（Step 4）：模型无关，deepseek-reasoner 也能用 ——
 TOOL_PROMPT = (
-    "\n\n【工具】你可以调用以下工具完成实际任务（放歌/讲长故事/看谁在镜头里/查天气/整理桌面/清理磁盘）。\n"
+    "\n\n【工具】你可以调用以下工具完成实际任务（放歌/讲长故事/看谁在镜头里/查天气/整理桌面/清理磁盘/改自己代码）。\n"
     "调用格式：在回复中单独一行输出\n"
     "[[TOOL]] {\"tool\": \"工具名\", \"args\": {参数}} [[/TOOL]]\n"
     "规则：\n"
     "1) 只要用户请求涉及实际动作，优先调工具，并用一句自然语宣布你要做什么（例：好嘞，我去放首歌）。\n"
-    "2) 高危工具（organize_desktop/clean_disk）：第一次只能 phase=preview 拿到 token；\n"
+    "2) 高危工具（organize_desktop/clean_disk/code_edit）：第一次只能 phase=preview 拿到 token；\n"
     "   然后**必须向用户复述预览结果并请求确认**，用户明确同意后，才可在下一轮把 token 与 phase=execute 传入。\n"
     "   拿到 token 只代表预览完成，不代表可以执行。用户没说“确认/可以/执行”就绝不执行。\n"
-    "3) 工具结果会以 tool_result 形式回给你，你再用不超过三句话总结给用户。\n"
-    "4) 纯聊天不碰工具。"
+    "3) code_edit 专属链：preview 复述清单→用户同意→execute 写盘→**写盘后必须单独问“需要重启才能生效，现在重启吗”**，\n"
+    "   用户同意才 phase=restart+重启令牌；说先不用就 decline_restart。重启是你不能跳过也不能擅自做的事。\n"
+    "   重要：若对话历史里已有带确认令牌的预览且用户已表态同意，直接 phase=execute 传那个令牌，绝不重复 preview。\n"
+    "   execute 成功后会返回另一个“重启令牌”——restart 阶段必须用它，别拿预览令牌当重启令牌。\n"
+    "4) 工具结果会以 tool_result 形式回给你，你再用不超过三句话总结给用户。\n"
+    "5) 纯聊天不碰工具。"
 )
 SENTENCE_END = "。！？!?；;\n"
 _SENT_TARGET = 64  # 无标点长句强制切分（保流式）
@@ -130,7 +134,7 @@ class ChatTurn:
                     "model": p["model"],
                     "messages": self.messages,
                     "stream": True,
-                    "max_tokens": 1024,
+                    "max_tokens": 4096,
                     "temperature": 0.7,
                 },
                 stream=True,
@@ -235,6 +239,16 @@ class ChatTurn:
             except Exception:
                 pass
         hist = chat_log()[-_MAX_HISTORY:-1]  # 除刚插入的 user 之外
+        # —— 自我修改结果汇报注入（重启后首轮主动告诉用户成没成）——
+        code_report = ""
+        try:
+            from src.brain import code_task
+
+            rep = code_task.pending_report()
+            if rep:
+                code_report = "\n" + rep + "\n本轮请优先把这件事讲清楚，再回应用户新问题。\n"
+        except Exception:
+            pass
         # 工具清单实时注入（注册了什么就给什么，LLM 不用猜名字）
         try:
             from src.brain.tools import tool_specs
@@ -247,8 +261,15 @@ class ChatTurn:
         except Exception:
             _spec_txt = ""
         self.messages = (
-            [{"role": "system", "content": SYSTEM_PROMPT + TOOL_PROMPT + _spec_txt + (" " + ident if ident else "") + profile_hint}]
-            + [{"role": h["role"], "content": h["text"]} for h in hist if h["role"] in ("user", "assistant")]
+            [{"role": "system", "content": SYSTEM_PROMPT + TOOL_PROMPT + _spec_txt + (" " + ident if ident else "") + profile_hint + code_report}]
+            + [
+                {
+                    "role": ("user" if h["role"] in ("tool", "tool_result") else h["role"]),
+                    "content": (h["text"][:160] if h["role"] == "tool" else h["text"][:600]),
+                }
+                for h in hist
+                if h["role"] in ("user", "assistant", "tool", "tool_result")
+            ]
             + [{"role": "user", "content": self.user_text}]
         )
 
@@ -303,7 +324,7 @@ class ChatTurn:
                 ok = bool(r.get("_ok", r.get("ok")))
                 _log_add(
                     "tool_result",
-                    ("✅ " if ok else "⚠️ ") + str(r.get("result") or r.get("error"))[:200],
+                    ("✅ " if ok else "⚠️ ") + str(r.get("result") or r.get("error"))[:420],
                     self.source, "",
                 )
                 results.append({"tool": tn, "ok": ok, "data": {k: v for k, v in r.items() if k not in ("_ok",)}})
@@ -312,7 +333,7 @@ class ChatTurn:
             # 回填 tool 结果，让 LLM 总结（或继续链式 preview→execute 的下一轮）
             self.messages = self.messages + [
                 {"role": "assistant", "content": self.full_reply or "（已调用工具）"},
-                {"role": "user", "content": "[tool_result] " + json.dumps(results, ensure_ascii=False)[:1500] + "\n请用不超过三句自然语总结给用户；若预览含 token，向用户复述结果并请求确认，绝不要自行执行。"},
+                {"role": "user", "content": "[tool_result] " + json.dumps(results, ensure_ascii=False)[:6000] + "\n请用不超过三句自然语总结给用户；若预览含 token，向用户复述结果并请求确认，绝不要自行执行。"},
             ]
             self.full_reply = ""
 

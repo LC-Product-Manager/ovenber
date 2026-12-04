@@ -36,6 +36,10 @@ ALIAS = {
     "organize": "organize_desktop", "整理": "organize_desktop",
     "clean": "clean_disk", "清理": "clean_disk", "cleanup": "clean_disk",
     "undo": "undo_organize",
+    "code": "code_edit", "modify_code": "code_edit", "self_edit": "code_edit",
+    "self_modify": "code_edit", "modify_self": "code_edit", "edit_code": "code_edit",
+    "查历史": "guard_history", "陌生人历史": "guard_history",
+    "看镜头": "check_stranger", "现在有谁": "check_stranger",
 }
 
 
@@ -78,19 +82,31 @@ def _short(x, n=160):
 
 # ---------- 消息中的 [[TOOL]] 块提取 ----------
 
-TOOL_RE = re.compile(r"\[\[TOOL\]\]\s*(\{.*?\})\s*\[\[/TOOL\]\]", re.S)
-
-
 def extract_blocks(text: str) -> tuple[list[dict], str]:
-    """从 LLM 回复中抽取工具调用块。返回 (calls, cleaned_text)"""
-    calls = []
-    for m in TOOL_RE.finditer(text):
-        try:
-            j = json.loads(m.group(1))
-            calls.append({"tool": j.get("tool", ""), "args": j.get("args") or {}})
-        except Exception:
-            continue
-    cleaned = TOOL_RE.sub("", text).strip()
+    """从 LLM 回复中抽取工具调用块。返回 (calls, cleaned_text)。
+    用 JSONDecoder.raw_decode 平衡解析：ops 嵌套花括号（Python 代码）也能整段吃下。"""
+    dec = json.JSONDecoder()
+    calls: list[dict] = []
+    parts: list[str] = []
+    idx, OPEN, CLOSE = 0, "[[TOOL]]", "[[/TOOL]]"
+    while True:
+        s = text.find(OPEN, idx)
+        if s < 0:
+            parts.append(text[idx:])
+            break
+        parts.append(text[idx:s])
+        e = text.find(CLOSE, s)
+        inner = text[s + len(OPEN):] if e < 0 else text[s + len(OPEN):e]
+        j = inner.find("{")
+        if j >= 0:
+            try:
+                obj, _ = dec.raw_decode(inner[j:])
+                if isinstance(obj, dict):
+                    calls.append({"tool": str(obj.get("tool", "")), "args": obj.get("args") or {}})
+            except Exception:
+                pass
+        idx = len(text) if e < 0 else e + len(CLOSE)
+    cleaned = "".join(parts).strip()
     return calls, cleaned
 
 
