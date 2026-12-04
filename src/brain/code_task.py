@@ -293,6 +293,14 @@ def execute(token: str) -> dict:
     _put_task(task)
     bdir = PROJECT_ROOT / task["backup_dir"]
     try:
+        # git 全局保底快照（失败不阻断，但记录——任务级备份照常兜底）
+        try:
+            from src.brain.tools.git_ops import _snapshot
+
+            gs = _snapshot(f"self-edit 保护点：{task['summary'][:60]}（任务 {task['id']}）")
+            _step(task, ("git 保护点已拍：" + str(gs.get("result", ""))[:60]) if gs.get("ok") else "git 快照失败（继续，任务备份兜底）")
+        except Exception as e:
+            _step(task, f"git 快照异常（继续，任务备份兜底）：{type(e).__name__}")
         bdir.mkdir(parents=True, exist_ok=True)
         # 备份所有已存在的目标文件
         for op in task["ops"]:
