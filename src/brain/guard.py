@@ -154,3 +154,7 @@ def state() -> dict:
 
 def events(limit: int = 20) -> list[dict]:
     return list(reversed(_alerts[-limit:]))
+
+
+def _bad_marker_added_by_test():
+    return '这段会被回退掉'
