@@ -139,17 +139,28 @@ def _rollback_execute(target: str = "", token: str = "") -> dict:
     ok, msg = spend_token("git_ops_rollback", f"rollback:{target}", token or "")
     if not ok:
         return {"ok": False, "error": msg}
-    # 0) 保底快照：把当前（可能是坏的）状态存住
+    # 0) 保底快照：把当前（可能是坏的）状态存住，并用 tag 钉死（防 reset 后脱离分支历史）
     s = _snapshot(f"auto: 回退到 {target} 前的保底快照")
+    backup_hint = ""
+    if s.get("ok"):
+        import re as _re
+
+        m = _re.search(r"\b[0-9a-f]{7,10}\b", str(s.get("result", "")))
+        if m:
+            tag = f"backup-{time.strftime('%m%d%H%M%S')}"
+            _run(["tag", tag, m.group(0)])
+            backup_hint = f"反悔用 hash：{m.group(0)}（已打 tag {tag}，随时可回退到这里）"
+            db.log_event("git_rollback_backup", {"tag": tag, "hash": m.group(0)})
+    else:
+        backup_hint = f"⚠ 保底快照没拍成（{s.get('error', '')[:80]}），本次回退没有反悔抓手，请确认"
     # 1) reset --hard 到目标
     r = _run(["reset", "--hard", target])
     if not r["ok"]:
-        return {"ok": False, "error": f"回退失败: {r['err'][:140]}（保底快照已存：{s.get('result','')}）"}
+        return {"ok": False, "error": f"回退失败: {r['err'][:140]}（{backup_hint}）"}
     after = _run(["log", "-1", "--format=%h %s"])
-    db.log_event("git_rollback", {"target": target, "backup": s.get("ok") is True})
+    db.log_event("git_rollback", {"target": target, "backup_ok": s.get("ok") is True})
     return {"ok": True, "result": (
-        f"已回退到 {after['out'].strip()}。当前状态与快照一致；"
-        f"回退前的状态我拍成了保底快照，想反悔回去说一声就行。"
+        f"已回退到 {after['out'].strip()}。{backup_hint}。"
         f"提醒：服务内存里可能还是旧代码，彻底生效需重启服务，要不要现在重启你说了算。"
     )}
 
