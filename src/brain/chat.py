@@ -24,6 +24,7 @@ from src.common import protocol
 ACTIVE: dict[str, "ChatTurn"] = {}          # device_id -> 进行中的对话
 _LOG: list[dict] = []
 _LOG_LOCK = threading.Lock()
+_LOG_SEQ = 0
 _MAX_LOG = 200
 _MAX_HISTORY = 12                            # 喂给 LLM 的最近轮数
 
@@ -45,7 +46,15 @@ SYSTEM_PROMPT = (
     "   c) 执行中每完成一步调 task_progress；用户问进度就 task_status 查了再答；\n"
     "   d) 结束必调 task_finish（成败都要），系统会语音提醒用户；\n"
     "   e) 防死循环：同参数重复调用被拦截、单任务 25 次调用封顶——被困就总结现状向用户求助，绝不硬埋头重试。\n"
-    "   单步小请求（放首已有的歌/查天气/开个应用）不走任务流。"
+    "   单步小请求（放首已有的歌/查天气/开个应用）不走任务流。\n"
+    "7.【多Agent协作】你是指挥官，手下有专业Agent（音乐小队/新闻速递/故事会/暖心陪聊/码农小桌/GitHub搬运工/情报搜索员/文件管家）：\n"
+    "   a) 判断分工：单一小活自己干（调工具）；专业/复合任务（找歌下载、查新闻、情感陪聊、改代码、拉GitHub仓库）委派 dispatch_agent；\n"
+    "   b) 拆解：一个大任务先拆成子任务清单，逐个委派（每轮只派一个，拿到结果再派下一个）；\n"
+    "   c) 纯聊天/情感陪聊可以自己聊，也可以派「暖心陪聊」——拿不准就自己上；\n"
+    "   d) 子 Agent 结果回来后你来汇总向用户汇报；子 Agent 的结论是参考，异常或矛盾你要追问或换人重派。\n"
+    "   e) 用户一次给多项任务时，先在心里列清单，逐项执行，最终回复前核对每项是否都完成，漏掉的补上；确实办不了的项要说明。\n"
+    "   f) 子 Agent 交回『已完成』式空汇报而不是内容本身时，换明确措辞重派一次（要求把内容原文写进结论），"
+    "仍拿不到就自己干或如实告知用户，绝不原样重派第三次。\n"
 )
 
 # —— Agent 工具协议（Step 4）：模型无关，deepseek-reasoner 也能用 ——
@@ -70,9 +79,13 @@ _SENT_TARGET = 64  # 无标点长句强制切分（保流式）
 
 
 def _log_add(role: str, text: str, source: str, speaker: str = "") -> dict:
+    # id 必须单调递增：若按 len(_LOG)+1 分配，ring 封顶 200 后所有新消息 id 恒为 201，
+    # 前端 after= 增量拉取会把新消息全部漏掉/重复拉到。
+    global _LOG_SEQ
     with _LOG_LOCK:
+        _LOG_SEQ += 1
         item = {
-            "id": len(_LOG) + 1, "ts": time.time(), "role": role,
+            "id": _LOG_SEQ, "ts": time.time(), "role": role,
             "text": text, "source": source, "speaker": speaker,
         }
         _LOG.append(item)
@@ -281,8 +294,17 @@ class ChatTurn:
             _skill_txt = skills.prompt_block()
         except Exception:
             _skill_txt = ""
+        # 可用 Agent 清单（Phase 11）
+        try:
+            from src.brain import subagent as _sa
+
+            _agent_txt = "\n【下属Agent】可委派 dispatch_agent 使用：\n" + "\n".join(
+                f"- {a['name']}：{a['desc']}（适合：{a['when']}）" for a in _sa.agents_catalog()
+            ) + "\n"
+        except Exception:
+            _agent_txt = ""
         self.messages = (
-            [{"role": "system", "content": SYSTEM_PROMPT + TOOL_PROMPT + _spec_txt + _skill_txt + (" " + ident if ident else "") + profile_hint + code_report}]
+            [{"role": "system", "content": SYSTEM_PROMPT + TOOL_PROMPT + _spec_txt + _skill_txt + _agent_txt + (" " + ident if ident else "") + profile_hint + code_report}]
             + [
                 {
                     "role": ("user" if h["role"] in ("tool", "tool_result") else h["role"]),

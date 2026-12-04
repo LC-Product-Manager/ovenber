@@ -1151,6 +1151,8 @@ function renderVision(){
 
 /* ---------- 对话页 ---------- */
 let chatLastId = 0;
+const chatRendered = new Set();   // 已渲染消息 id（并发轮询响应乱序返回时防重复 append）
+let chatLoading = false;           // 防重入：上一次轮询未回来不发起下一次
 function chatBubble(m){
   const mine = m.role === 'user';
   if (m.role === 'tool' || m.role === 'tool_result'){
@@ -1170,18 +1172,27 @@ function chatBubble(m){
   </div>`;
 }
 async function loadChat(){
+  if (chatLoading) return;
+  chatLoading = true;
   try{
     const d = await req('/api/chat/log?after=' + chatLastId);
     if (d.log.length){
       const box = $('#chatBox');
       if (chatLastId === 0) box.innerHTML = '';
-      d.log.forEach(m => box.insertAdjacentHTML('beforeend', chatBubble(m)));
-      chatLastId = d.log[d.log.length-1].id;
-      box.scrollTop = box.scrollHeight;
+      let added = false;
+      d.log.forEach(m => {
+        if (chatRendered.has(m.id)) return;    // 同一 id 只渲染一次（响应乱序兜底）
+        chatRendered.add(m.id);
+        box.insertAdjacentHTML('beforeend', chatBubble(m));
+        added = true;
+        if (m.id > chatLastId) chatLastId = m.id;  // 单调推进，防旧响应把游标拉回去
+      });
+      if (added) box.scrollTop = box.scrollHeight;
     } else if (chatLastId === 0){
       box.innerHTML = '<div class="loading">暂无对话 —— 按 F9 说话（需感知端运行），或在下方输入文字</div>';
     }
   }catch(e){}
+  finally{ chatLoading = false; }
 }
 async function sendChat(){
   const el = $('#chatInput');
@@ -1196,7 +1207,7 @@ async function sendChat(){
 $('#btnChatSend').onclick = sendChat;
 $('#chatInput').addEventListener('keydown', ev=>{ if (ev.key==='Enter') sendChat(); });
 $('#btnChatClear').onclick = async ()=>{
-  try{ await req('/api/chat/clear',{method:'POST',body:'{}'}); chatLastId = 0; loadChat(); toast('对话已清空'); }catch(e){}
+  try{ await req('/api/chat/clear',{method:'POST',body:'{}'}); chatLastId = 0; chatRendered.clear(); loadChat(); toast('对话已清空'); }catch(e){}
 };
 
 /* ---------- 外部能力 Key ---------- */
