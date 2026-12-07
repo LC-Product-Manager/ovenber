@@ -24,7 +24,7 @@ from src.common.config import Config
 class SensorApp:
     """感知端主对象：持有 ws 发送能力，供各管线线程安全发事件。"""
 
-    def __init__(self, ws, loop: asyncio.AbstractEventLoop, device_id: str, camera: str, ptt_key: str):
+    def __init__(self, ws, loop: asyncio.AbstractEventLoop, device_id: str, camera: str, ptt_key: str, wake_enabled: bool = True):
         self.ws = ws
         self.loop = loop
         self.device_id = device_id
@@ -32,7 +32,7 @@ class SensorApp:
         from src.sensor.audio import AudioPipeline
 
         self.vision = VisionPipeline(device_id, self.send_event, camera)
-        self.audio = AudioPipeline(self, ptt_key)
+        self.audio = AudioPipeline(self, ptt_key, wake_enabled=wake_enabled)
 
     def send_event(self, type_: str, data: dict) -> None:
         """任意线程可调：把事件安全投递到 ws 发送协程"""
@@ -75,15 +75,20 @@ async def _serve_once(selftest: bool) -> int:
 
             # —— 常驻模式：心跳保活 + 监听大脑下发 ——
             loop = asyncio.get_running_loop()
+            wake_on = bool(cfg.get("sensor.wake_enabled", True))
             app = SensorApp(
                 ws, loop, device_id,
                 str(cfg.get("device.camera", "auto")),
                 str(cfg.get("sensor.ptt_key", "f9")),
+                wake_enabled=wake_on,
             )
             app.vision.start()   # 视觉管线（Step 1）
-            app.audio.start()    # 音频管线（Step 2：F9 说话 / Esc 打断 / TTS 播放）
+            app.audio.start()    # 音频管线（Step 2）
             key_hint = str(cfg.get("sensor.ptt_key", "f9")).upper()
-            print(f"[感知端] 语音就绪：按住 {key_hint} 说话，松开识别；Esc 停止播报")
+            if wake_on:
+                print(f"[感知端] 语音就绪：待机中，说「小弟」唤醒；或按住 {key_hint} 说话；Esc 停播报")
+            else:
+                print(f"[感知端] 语音就绪（唤醒词关）：按住 {key_hint} 说话，松开识别；Esc 停止播报")
             recv_task = asyncio.create_task(_recv_loop(ws, app))
             try:
                 hb = 0

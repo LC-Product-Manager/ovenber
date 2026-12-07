@@ -78,6 +78,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         db.log_event("task_monitor_failed", {"e": f"{type(e).__name__}: {e}"[:160]})
 
+    # 长期记忆：重启恢复对话历史（前端续接，不再清空）
+    try:
+        from src.brain import chat as _chat
+
+        _chat.restore_chat_log()
+        db.log_event("chat_history_restored", {"rows": len(_chat.chat_log())})
+    except Exception as e:
+        db.log_event("chat_restore_failed", {"e": f"{type(e).__name__}: {e}"[:160]})
+
     yield
     try:
         from src.brain import mcp_client

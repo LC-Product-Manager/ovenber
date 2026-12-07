@@ -44,6 +44,8 @@ SYSTEM_PROMPT = (
     "   a) 先判断能力→调 task_start 登记（能做给分步方案；有缺口讲解决选项；做不了讲原因和替代路）；\n"
     "   b) 把方案讲给用户等确认，他确认才 task_confirm 后开始执行；\n"
     "   c) 执行中每完成一步调 task_progress；用户问进度就 task_status 查了再答；\n"
+    "   c2) 用户问「你在干什么/在忙什么/工作情况/有哪些任务」这类工作盘点问题 → 先调 task_report，"
+    "把返回内容（正在执行的、哪个Agent在干什么、最近完成的、卡住的建议）用口语化分段讲给用户，绝不是干巴巴念清单；\n"
     "   d) 结束必调 task_finish（成败都要），系统会语音提醒用户；\n"
     "   e) 防死循环：同参数重复调用被拦截、单任务 25 次调用封顶——被困就总结现状向用户求助，绝不硬埋头重试。\n"
     "   单步小请求（放首已有的歌/查天气/开个应用）不走任务流。\n"
@@ -55,6 +57,19 @@ SYSTEM_PROMPT = (
     "   e) 用户一次给多项任务时，先在心里列清单，逐项执行，最终回复前核对每项是否都完成，漏掉的补上；确实办不了的项要说明。\n"
     "   f) 子 Agent 交回『已完成』式空汇报而不是内容本身时，换明确措辞重派一次（要求把内容原文写进结论），"
     "仍拿不到就自己干或如实告知用户，绝不原样重派第三次。\n"
+    "   g) 改代码类的委派（码农小桌）：它交回的是修改预览+确认令牌——你把清单逐条复述给用户并明确请求确认；"
+    "用户同意后由你调 code_edit(phase=execute, token=令牌) 完成写盘（不必再委派），写盘后按 code_edit 规则单独问是否重启。"
+    "用户不同意就作废，不要执行。\n"
+    "8.【长期记忆】重要的事主动记住，跨重启不丢：\n"
+    "   a) 用户告诉你关于他自己的持久事实/偏好/称呼/安排（如：叫我洋洋、我爱听纯音乐、周五要开会）\n"
+    "      → 立即调 remember(content=一句完整事实, category=fact/preference/schedule/name, name=短语键可选)；\n"
+    "   b) 不用告诉用户密码这类信息我不记；记忆后不必专门宣布“已记住”，自然继续对话（首次可简短确认一句）；\n"
+    "   c) 用户问“你记得我什么/我叫什么/我喜欢什么” → 优先凭注入的【长期记忆】回答，不够再调 recall；\n"
+    "   d) 用户明确要求忘记 → 调 forget(keyword 或 recall 列出的编号 mid)；\n"
+    "   e) 对话开始时已注入TA的已有记忆，别当没看见、别重复问已知的事。\n"
+    "9.【常驻与语音】你是随时在线的桌面伙伴：待机时用户说「小弟」唤醒（你已应答一声“哎，我在”）；\n"
+    "   唤醒后免按键连续对话（说完自动识别），90 秒没动静会自动回待机。语音刚唤醒时的第一句往往带“小弟”\n"
+    "   或直接是指令，正常理解执行即可，别科普唤醒机制。费时任务放心后台跑，用户问进展走任务流汇报。\n"
 )
 
 # —— Agent 工具协议（Step 4）：模型无关，deepseek-reasoner 也能用 ——
@@ -79,13 +94,17 @@ _SENT_TARGET = 64  # 无标点长句强制切分（保流式）
 
 
 def _log_add(role: str, text: str, source: str, speaker: str = "") -> dict:
-    # id 必须单调递增：若按 len(_LOG)+1 分配，ring 封顶 200 后所有新消息 id 恒为 201，
-    # 前端 after= 增量拉取会把新消息全部漏掉/重复拉到。
+    # id 与 DB 同源（持旧化）；DB 写失败降级为内存自增，前端展示不受影响。
     global _LOG_SEQ
+    mid = db.add_chat_message(role, text, source, speaker)
     with _LOG_LOCK:
-        _LOG_SEQ += 1
+        if mid is None or mid <= _LOG_SEQ:
+            _LOG_SEQ += 1
+            mid = _LOG_SEQ
+        else:
+            _LOG_SEQ = mid
         item = {
-            "id": _LOG_SEQ, "ts": time.time(), "role": role,
+            "id": mid, "ts": time.time(), "role": role,
             "text": text, "source": source, "speaker": speaker,
         }
         _LOG.append(item)
@@ -100,8 +119,22 @@ def chat_log(after_id: int = 0) -> list[dict]:
 
 
 def clear_chat() -> None:
+    """清空对话：内存 ring + 持久化库一起清（服务重启后也不会“复活”）。"""
+    db.clear_chat_messages()
     with _LOG_LOCK:
         _LOG.clear()
+        # _LOG_SEQ 不归零：下次 _log_add 会从 DB 自增里拿到新的更大 id，归零反而可能导致 id 回退
+
+
+def restore_chat_log(n: int = 200) -> None:
+    """启动时从 DB 恢复最近对话（2026-12-07：重启不再丢历史）。"""
+    global _LOG_SEQ
+    rows = db.load_chat_messages(n)
+    with _LOG_LOCK:
+        if rows:
+            _LOG.clear()
+            _LOG.extend(rows)
+            _LOG_SEQ = max(r["id"] for r in rows)
 
 
 class ChatTurn:
@@ -249,7 +282,13 @@ class ChatTurn:
         elif p:
             ident = "摄像头前有未被识别的人（可能是陌生人或用户）。"
 
-        # per-user 记忆档案（聊过的偏好）
+        # per-user 记忆档案（聊过的偏好）+ 长期记忆上下文（2026-12-07）
+        from src.brain import memory
+
+        memory.set_current_speaker(iid, name)
+        mem_txt = memory.snapshot_for(iid)
+        if mem_txt:
+            mem_txt = "\n" + mem_txt + "\n"
         if iid:
             try:
                 import sqlite3
@@ -304,7 +343,7 @@ class ChatTurn:
         except Exception:
             _agent_txt = ""
         self.messages = (
-            [{"role": "system", "content": SYSTEM_PROMPT + TOOL_PROMPT + _spec_txt + _skill_txt + _agent_txt + (" " + ident if ident else "") + profile_hint + code_report}]
+            [{"role": "system", "content": SYSTEM_PROMPT + TOOL_PROMPT + _spec_txt + _skill_txt + _agent_txt + (" " + ident if ident else "") + profile_hint + code_report + mem_txt}]
             + [
                 {
                     "role": ("user" if h["role"] in ("tool", "tool_result") else h["role"]),

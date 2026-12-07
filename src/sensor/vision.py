@@ -62,9 +62,11 @@ class VisionPipeline:
         idx = self._camera_index()
         cap = None
         fail = 0
-        # 检出人脸后 1.2s 一报（连续在场），无人脸 4s 一报（presence 心跳）
+        # 检出人脸后 1.2s 一报（连续在场），无人脸 4s 一报（presence 心跳）；
+        # 待机（桌宠静默）时进一步降频：无脸 10s 一报、有脸也1.2s不降（安防不能盲区）
         INTERVAL_FACE = 1.2
         INTERVAL_IDLE = 4.0
+        INTERVAL_IDLE_SB = 10.0
         nxt = 0.0
         while not self._stop.is_set():
             if cap is None or not cap.isOpened():
@@ -125,8 +127,15 @@ class VisionPipeline:
                         )
                         nxt = now + INTERVAL_FACE
                         continue
-            # 无人脸：presence 心跳（大脑端清空在镜人物）
-            self._send(protocol.FACE_EVENT, {"face_b64": "", "pos_h": None})
-            nxt = now + INTERVAL_IDLE
+            # 无人脸：presence 心跳（大脑端清空在镜人物）。音频待机（桌宠静默）时降频省 CPU
+            standby = False
+            try:
+                host = getattr(self._send, "__self__", None)      # SensorApp 实例
+                audio = getattr(host, "audio", None)
+                standby = bool(getattr(audio, "is_standby", False))
+            except Exception:
+                pass
+            self._send(protocol.FACE_EVENT, {"face_b64": "", "pos_h": None, "standby": standby})
+            nxt = now + (INTERVAL_IDLE_SB if standby else INTERVAL_IDLE)
         if cap is not None:
             cap.release()

@@ -120,6 +120,29 @@ def status():
     }
 
 
+# ---------- 开机自启（2026-12-07 桌宠常驻；启动文件夹快捷方式方案） ----------
+
+
+@router.get("/api/autostart")
+def autostart_status():
+    from src.brain import autostart as _as
+
+    return {"enabled": _as.autostart_get()}
+
+
+@router.put("/api/autostart")
+def autostart_toggle(b: dict):
+    from src.brain import autostart as _as
+    from src.common.paths import PROJECT_ROOT
+
+    enabled = bool(b.get("enabled"))
+    ok, note = _as.autostart_set(enabled, str(PROJECT_ROOT))
+    if not ok:
+        raise HTTPException(500, note)
+    db.log_event("autostart_changed", {"enabled": enabled, "note": note[:80]})
+    return {"ok": True, "enabled": enabled, "note": note}
+
+
 # ---------- 模型接入（多 Provider，OpenAI 兼容协议） ----------
 
 class Provider(BaseModel):
@@ -675,6 +698,70 @@ def chat_log(after: int = 0):
 def chat_clear():
     _chat.clear_chat()
     return {"ok": True}
+
+
+# ---------- 长期记忆管理（2026-12-07） ----------
+
+class MemoryBody(BaseModel):
+    content: str = ""
+    category: str = "fact"
+    name: str = ""
+    identity_id: str = ""
+
+
+@router.get("/api/memories")
+def memories_list(keyword: str = "", limit: int = 100, identity_id: str = ""):
+    """管理页列表：keyword 可选过滤；identity_id 空返回全部（跨用户可见）。"""
+    from src.brain import memory as _mem
+
+    c = db._conn()
+    try:
+        kw = (keyword or "").strip()
+        if kw:
+            rows = c.execute(
+                "SELECT m.id, m.identity_id, m.category, m.name, m.content, m.updated_at, m.hits, "
+                "COALESCE(i.name, '') AS owner "
+                "FROM memories m LEFT JOIN identities i ON i.id = m.identity_id "
+                "WHERE m.content LIKE ? OR m.name LIKE ? ORDER BY m.updated_at DESC LIMIT ?",
+                (f"%{kw}%", f"%{kw}%", min(max(limit, 1), 500)),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT m.id, m.identity_id, m.category, m.name, m.content, m.updated_at, m.hits, "
+                "COALESCE(i.name, '') AS owner "
+                "FROM memories m LEFT JOIN identities i ON i.id = m.identity_id "
+                "ORDER BY m.updated_at DESC LIMIT ?",
+                (min(max(limit, 1), 500),),
+            ).fetchall()
+    finally:
+        c.close()
+    from src.brain.memory import CATEGORY_CN
+
+    out = [
+        {
+            "id": r[0], "identity_id": r[1], "category": r[2], "category_cn": CATEGORY_CN.get(r[2], r[2]),
+            "name": r[3], "content": r[4],
+            "updated_at": r[5], "hits": r[6],
+            "owner": r[7] or ("全局" if not r[1] else "未知用户"),
+        }
+        for r in rows
+    ]
+    return {"memories": out}
+
+
+@router.post("/api/memories")
+def memories_add(b: MemoryBody):
+    from src.brain import memory as _mem
+
+    r = _mem.remember(b.content, b.category, b.name, b.identity_id or None)
+    return r
+
+
+@router.delete("/api/memories/{mid}")
+def memories_del(mid: int):
+    from src.brain import memory as _mem
+
+    return _mem.forget("", mid)
 
 
 @router.get("/api/vision")

@@ -19,11 +19,14 @@ class DeviceHub:
         self._devices: dict[str, dict] = {}
 
     def register(self, device_id: str, ws: WebSocket) -> None:
-        self._devices[device_id] = {"ws": ws, "last_seen": time.time()}
+        self._devices[device_id] = {"ws": ws, "last_seen": time.time(), "st": {}}
 
-    def touch(self, device_id: str) -> None:
-        if device_id in self._devices:
-            self._devices[device_id]["last_seen"] = time.time()
+    def touch(self, device_id: str, status: dict | None = None) -> None:
+        d = self._devices.get(device_id)
+        if d:
+            d["last_seen"] = time.time()
+            if status:
+                d["st"] = status
 
     def unregister(self, device_id: str) -> None:
         self._devices.pop(device_id, None)
@@ -50,6 +53,7 @@ class DeviceHub:
                 "device_id": k,
                 "online": (now - v["last_seen"]) < 15,
                 "last_seen": time.strftime("%H:%M:%S", time.localtime(v["last_seen"])),
+                "st": v.get("st") or {},
             }
             for k, v in self._devices.items()
         ]
@@ -324,7 +328,7 @@ async def device_endpoint(ws: WebSocket):
                 continue
             t = msg.get("type", "")
             if t == protocol.HEARTBEAT:
-                hub.touch(device_id)
+                hub.touch(device_id, msg.get("data") or None)
                 await ws.send_text(json.dumps(protocol.make(protocol.HEARTBEAT, "brain"), ensure_ascii=False))
             elif t == protocol.FACE_EVENT:
                 await _handle_face_event(device_id, msg.get("data") or {})
@@ -332,6 +336,11 @@ async def device_endpoint(ws: WebSocket):
                 import asyncio as _aio
 
                 _aio.get_running_loop().create_task(_handle_speech(device_id, msg.get("data") or {}))
+            elif t == protocol.WAKE_EVENT:
+                # 唤醒词命中：感知端已本地应答「哎，我在」；大脑记录事件，
+                # 用户随后的语音段走 speech_event 正常对话（感知端 VAD 自动收音已开启）。
+                db.log_event("wake_event", {"device_id": device_id, "kw": (msg.get("data") or {}).get("keyword", "")})
+                print("[大脑] 唤醒词命中，感知端已应答，等用户说话")
             elif t == protocol.INTERRUPT:
                 from src.brain import chat as _chat
 

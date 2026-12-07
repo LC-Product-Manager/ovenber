@@ -1,39 +1,86 @@
-"""感知端 · 音频管线：PTT 按键采集 + TTS 播放 + 打断。
+# -*- coding: utf-8 -*-
+"""感知端 · 音频管线 v2：待机唤醒 + PTT 按键 + TTS 播放 + 打断。
 
-交互（本阶段，无唤醒词）：
-    按住 F9  → 录音（再按一次无效，松开结束）
-    松开 F9  → 语音段发大脑（speech_event）
-    Esc      → 停止当前播报 + 通知大脑打断
-    TTS 期间按 F9 → 停播并直接开始新录音（抢话）
+模式（2026-12-07 桌宠常驻需求）：
+    standby（默认待机）：仅 KWS 唤醒词监听（低耗），说「小弟」唤醒；
+                        F9 仍可用（按键直接唤醒）
+    awake（活跃）：KWS 停（省 CPU），VAD 自动收音（说完自动停，不按 F9），
+                  F9 按住说话照旧；TTS 播放期间收音静默（防自听回环）；
+                  90 秒无语音交互自动回 standby
 
-设备映射在 config：sensor.ptt_key = f9 | ctrl
+音频事件仍走协议：speech_event（语音段）/ interrupt；新增 wake_event（唤醒通知大脑应答）。
+模型：models/kws/wenetspeech + models/kws/keywords.txt（sherpa-onnx KWS，int8 约 5MB）。
 """
 from __future__ import annotations
 
 import base64
-import ctypes
 import io
 import threading
 import time
 import wave as _w
 
 from src.common import protocol
+from src.common.paths import MODELS_DIR
 
 VK = {"f9": 0x78, "ctrl": 0xA2, "esc": 0x1B}
 SR = 16000
-MIN_DUR_SEC = 0.3  # 过短视为误触
+MIN_DUR_SEC = 0.3       # 过短视为误触
+AWAKE_TIMEOUT = 90      # 活跃无交互回落秒数
+VAD_THRES_RMS = 700.0   # 人声 RMS 门槛（16bit PCM）
+VAD_SIL_SEC = 0.8       # 静音收尾秒数
+VAD_MAX_SEC = 30.0      # 单段最长
+
+
+def _alog(msg: str) -> None:
+    """音频链路事件落盘（data/run/sensor-audio.log）——排查无声/唤醒问题的关键观测点。"""
+    try:
+        from src.common.paths import DATA_DIR
+
+        d = DATA_DIR / "run"
+        d.mkdir(parents=True, exist_ok=True)
+        with open(str(d / "sensor-audio.log"), "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
 
 
 def _key_down(vk: int) -> bool:
+    import ctypes
+
     return bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
 
 
+def _load_kws():
+    """懒加载 KWS 唤醒词引擎。失败返回 None（F9 模式照常可用）。"""
+    try:
+        import sherpa_onnx
+
+        m = MODELS_DIR / "kws" / "wenetspeech"
+        kw = MODELS_DIR / "kws" / "keywords.txt"
+        enc = m / "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
+        dec = m / "decoder-epoch-12-avg-2-chunk-16-left-64.onnx"
+        joi = m / "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
+        tok = m / "tokens.txt"
+        if not (enc.exists() and dec.exists() and joi.exists() and tok.exists() and kw.exists()):
+            _alog("KWS 模型缺失（models/kws/），待机唤醒不可用，仅 F9 模式")
+            return None
+        return sherpa_onnx.KeywordSpotter(
+            encoder=str(enc), decoder=str(dec), joiner=str(joi),
+            tokens=str(tok), keywords_file=str(kw),
+            num_threads=1, keywords_threshold=0.25,
+        )
+    except Exception as e:
+        _alog(f"KWS 加载失败: {type(e).__name__}: {e}")
+        return None
+
+
 class AudioPipeline:
-    def __init__(self, app, ptt_key: str = "f9"):
+    def __init__(self, app, ptt_key: str = "f9", wake_enabled: bool = True):
         self.app = app
         self.vk = VK.get((ptt_key or "f9").lower(), VK["f9"])
+        self.wake_enabled = bool(wake_enabled)
         self._stop = threading.Event()
-        self._status = "init"      # init | ready | listening | no_mic | error
+        self._status = "init"      # init | ready | standby | awake | no_mic | error
         self._rec_buf: list[bytes] = []
         self._rec_frames = 0
         self._rec_stream = None
@@ -42,6 +89,18 @@ class AudioPipeline:
         self._play_cv = threading.Condition()
         self._cur_stream = None
         self._abort_play = False
+        # 唤醒状态机
+        self._mode = "standby" if self.wake_enabled else "awake"
+        self._wake_expire = time.time() + AWAKE_TIMEOUT
+        self._kws = None
+        self._kws_in = None        # 待机 KWS 常驻采集流
+        self._kws_stream = None
+        self._kws_thread = None
+        self._kws_chunks: list[bytes] = []   # KWS 音频块缓冲
+        self._kws_lock = threading.Lock()
+        self._vad_in = None        # 活跃自动收音流
+        self._vad_thread = None
+        self._ptt_active = False   # F9 录音中（期间 VAD/KWS 挂起）
         # 依赖探测
         try:
             import sounddevice  # noqa: F401
@@ -61,19 +120,241 @@ class AudioPipeline:
     def status(self) -> str:
         return self._status
 
+    @property
+    def is_standby(self) -> bool:
+        return self._mode == "standby"
+
     # ---------- 生命周期 ----------
 
     def start(self) -> None:
         threading.Thread(target=self._key_loop, name="ptt-keys", daemon=True).start()
         threading.Thread(target=self._play_loop, name="tts-play", daemon=True).start()
+        threading.Thread(target=self._mode_watcher, name="mode-watcher", daemon=True).start()
         if self._sd:
             self._status = "ready"
+            if self.wake_enabled:
+                self._enter_standby()
 
     def stop(self) -> None:
         self._stop.set()
         self.stop_playback()
+        for s in (self._kws_in, self._vad_in):
+            if s is not None:
+                try:
+                    s.stop()
+                    s.close()
+                except Exception:
+                    pass
 
-    # ---------- 录音（PTT） ----------
+    # ---------- 模式切换 ----------
+
+    def _enter_standby(self) -> None:
+        """待机：开 KWS 常驻采集（低 CPU：100ms 一块、单线程 int8 推理）。"""
+        with self._kws_lock:
+            if self._kws_in is not None or not self._sd or not self.wake_enabled:
+                return
+            if self._kws is None:
+                self._kws = _load_kws()
+                if self._kws is None:
+                    return
+            import sounddevice as sd
+
+            try:
+                self._kws_stream = self._kws.create_stream()
+                self._kws_in = sd.InputStream(
+                    samplerate=SR, channels=1, dtype="int16", blocksize=1600, callback=self._kws_cb)
+                self._kws_in.start()
+                if self._kws_thread is None or not self._kws_thread.is_alive():
+                    self._kws_thread = threading.Thread(target=self._kws_loop, name="kws", daemon=True)
+                    self._kws_thread.start()
+            except Exception as e:
+                _alog(f"KWS 采集流打开失败: {e}，回 F9 模式")
+                self._kws_in = None
+                return
+            self._mode = "standby"
+            self._status = "standby"
+        _alog("进入待机（KWS 监听中：小弟）")
+
+    def _enter_awake(self, by: str) -> None:
+        """唤醒：关 KWS，开 VAD 自动收音。by: kws|f9|brain。"""
+        with self._kws_lock:
+            if self._mode == "awake":
+                self._wake_expire = time.time() + AWAKE_TIMEOUT
+                return
+            k = self._kws_in
+            self._kws_in = None
+            self._kws_stream = None
+            if k is not None:
+                try:
+                    k.stop()
+                    k.close()
+                except Exception:
+                    pass
+            self._mode = "awake"
+            self._status = "awake"
+        self._wake_expire = time.time() + AWAKE_TIMEOUT
+        if by == "kws":
+            _alog("唤醒词命中 → 活跃（应答一声）")
+            # 本地应答一声（不等大脑，立即反馈）
+            self._local_ack()
+            self.app.send_event(protocol.WAKE_EVENT, {"keyword": "小弟"})
+        else:
+            _alog(f"按键/大脑唤醒（{by}）→ 活跃")
+        self._vad_start()
+
+    def _local_ack(self) -> None:
+        """唤醒即答：一句话 WAV 内嵌（离线，18KB 级）——免 TTS 延迟。"""
+        try:
+            from src.sensor.voice_assets import ACK_WAV_B64
+
+            data = base64.b64decode(ACK_WAV_B64)
+            self.on_tts_play({"seq": -1, "fmt": "wav", "audio_b64": ACK_WAV_B64.decode("ascii"),
+                              "text": "我在"})
+        except Exception:
+            pass  # 资产缺失就静默，等大脑回话
+
+    def _vad_start(self) -> None:
+        if not self._sd or self._vad_in is not None:
+            return
+        import sounddevice as sd
+
+        try:
+            self._vad_in = sd.InputStream(
+                samplerate=SR, channels=1, dtype="int16", blocksize=1600, callback=self._vad_cb)
+            self._vad_in.start()
+            if self._vad_thread is None or not self._vad_thread.is_alive():
+                self._vad_thread = threading.Thread(target=self._vad_loop, name="vad", daemon=True)
+                self._vad_thread.start()
+        except Exception as e:
+            _alog(f"VAD 采集流打开失败: {e}")
+
+    def _vad_stop(self) -> None:
+        v = self._vad_in
+        self._vad_in = None
+        if v is not None:
+            try:
+                v.stop()
+                v.close()
+            except Exception:
+                pass
+
+    def _mode_watcher(self) -> None:
+        """活跃超时回落待机（无语音、无播报、无按键时）。"""
+        while not self._stop.is_set():
+            time.sleep(2.0)
+            try:
+                if (self._mode == "awake" and time.time() > self._wake_expire
+                        and self._cur_stream is None and not self._ptt_active):
+                    _alog("活跃超时（90s 无交互）→ 待机")
+                    self._vad_stop()
+                    if self.wake_enabled:
+                        self._enter_standby()
+            except Exception as e:
+                _alog(f"模式看护异常: {e}")
+
+    # ---------- KWS 待机监听 ----------
+
+    def _kws_cb(self, indata, frames, t, status):
+        if self._kws_in is None or self._cur_stream is not None or self._ptt_active:
+            return
+        with self._kws_lock:
+            self._kws_chunks.append(bytes(indata))
+            if len(self._kws_chunks) > 80:
+                del self._kws_chunks[:40]
+
+    def _kws_loop(self) -> None:
+        """待机 KWS 推理循环：拿缓冲块喂 stream，命中即唤醒。"""
+        import numpy as np
+
+        while not self._stop.is_set():
+            time.sleep(0.06)
+            with self._kws_lock:
+                if self._kws_stream is None:
+                    continue
+                chunks = self._kws_chunks
+                self._kws_chunks = []
+            if not chunks:
+                continue
+            try:
+                for ch in chunks:
+                    arr = np.frombuffer(ch, dtype=np.int16).astype(np.float32) / 32768.0
+                    self._kws_stream.accept_waveform(SR, arr)
+                while self._kws is not None and self._kws.is_ready(self._kws_stream):
+                    self._kws.decode_stream(self._kws_stream)
+                    kw = self._kws.get_result(self._kws_stream)
+                    if kw and "小桌" in kw:
+                        self._kws.reset_stream(self._kws_stream)
+                        self._enter_awake("kws")
+                        return   # 本线程退役；再入待机时重建
+            except Exception as e:
+                _alog(f"KWS 推理异常: {e}")
+                time.sleep(1)
+
+    # ---------- VAD 自动收音（活跃期，无需按键） ----------
+
+    def _vad_cb(self, indata, frames, t, status):
+        # 音频回调仅占位（read 轮询模式采集）；播放/按键期间由 _vad_loop 跳过
+        return
+
+    def _vad_loop(self) -> None:
+        """轮询拉流 VAD：RMS 起音 → 收集 → 静音 0.8s / 超 30s 切段 → speech_event。"""
+        import numpy as np
+
+        rec: list = []
+        sil = 0.0
+        t0 = 0.0
+        while not self._stop.is_set() and self._vad_in is not None:
+            time.sleep(0.1)
+            if self._cur_stream is not None or self._ptt_active or self._vad_in is None:
+                continue
+            try:
+                data, _ = self._vad_in.read(1600)   # 100ms 一块
+            except Exception:
+                break
+            arr = np.frombuffer(data, dtype=np.int16)
+            rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2)))
+            if rms > VAD_THRES_RMS:
+                if not rec:
+                    t0 = time.time()
+                rec.append(arr.copy())
+                sil = 0.0
+            elif rec:
+                sil += 0.1
+                rec.append(arr.copy())          # 尾部静音带上，识别更稳
+                if sil >= VAD_SIL_SEC or time.time() - t0 >= VAD_MAX_SEC:
+                    self._vad_flush(rec, t0)
+                    rec = []
+                    sil = 0.0
+
+    def _vad_flush(self, rec, t0: float) -> None:
+        import numpy as np
+
+        if not rec:
+            return
+        raw = np.concatenate(rec).astype(np.int16).tobytes()
+        dur = time.time() - t0
+        frames = len(raw) // 2
+        if dur < MIN_DUR_SEC or frames < SR * MIN_DUR_SEC:
+            return
+        bio = io.BytesIO()
+        with _w.open(bio, "wb") as f:
+            f.setnchannels(1)
+            f.setsampwidth(2)
+            f.setframerate(SR)
+            f.writeframes(raw)
+        wav = bio.getvalue()
+        self._wake_expire = time.time() + AWAKE_TIMEOUT   # 有语音交互：活跃期续期
+        _alog(f"VAD 自动切段 {dur:.1f}s → 发大脑")
+        self.app.send_event(
+            protocol.SPEECH_EVENT,
+            {
+                "audio_b64": base64.b64encode(wav).decode("ascii"),
+                "duration_ms": int(dur * 1000),
+                "sample_rate": SR,
+            },
+        )
+
+    # ---------- F9 按键（保留：手动唤醒/手动录音） ----------
 
     def _key_loop(self) -> None:
         if not self._sd:
@@ -89,7 +370,6 @@ class AudioPipeline:
             except Exception as e:
                 print(f"[音频] 采集异常: {e}")
                 self._status = "error"
-            # Esc 全局：停播 + 打断
             if _key_down(VK["esc"]):
                 if self._abort_play is False and (self._cur_stream is not None):
                     self.app.send_event(protocol.INTERRUPT, {"origin": "esc"})
@@ -98,11 +378,14 @@ class AudioPipeline:
             time.sleep(0.02)
 
     def _on_press(self) -> None:
+        self._ptt_active = True
         if self._cur_stream is not None:  # 播报中抢话
             self.app.send_event(protocol.INTERRUPT, {"origin": "ptt"})
             self.stop_playback()
         if self._rec_stream is not None:
             return
+        if self._mode != "awake":
+            self._enter_awake("f9")
         import sounddevice as sd
 
         self._rec_buf, self._rec_frames = [], 0
@@ -125,6 +408,7 @@ class AudioPipeline:
             print(f"[音频] 麦克风打开失败: {e}")
 
     def _on_release(self) -> None:
+        self._ptt_active = False
         st, self._rec_stream = self._rec_stream, None
         dur = time.time() - getattr(self, "_rec_t0", time.time())
         try:
@@ -133,7 +417,7 @@ class AudioPipeline:
                 st.close()
         except Exception:
             pass
-        self._status = "ready"
+        self._status = "awake" if self._mode == "awake" else "ready"
         if dur < MIN_DUR_SEC or self._rec_frames < SR * MIN_DUR_SEC:
             print("[音频] 按住时间太短，忽略")
             return
@@ -145,6 +429,7 @@ class AudioPipeline:
             f.setframerate(SR)
             f.writeframes(raw)
         wav = bio.getvalue()
+        self._wake_expire = time.time() + AWAKE_TIMEOUT
         self.app.send_event(
             protocol.SPEECH_EVENT,
             {
@@ -158,11 +443,14 @@ class AudioPipeline:
     # ---------- 播放 ----------
 
     def on_tts_play(self, data: dict) -> None:
+        _alog(f"入队 TTS 段：seq={data.get('seq')} 长度={len(data.get('audio_b64') or '')}b 文本={(data.get('text') or '')[:30]}")
+        self._wake_expire = time.time() + AWAKE_TIMEOUT   # 播报也是交互（活跃期续期）
         with self._play_cv:
             self._play_q.append(data)
             self._play_cv.notify_all()
 
     def stop_playback(self) -> None:
+        _alog("停止播报（stop_playback 被调）")
         with self._play_cv:
             self._abort_play = True
             self._play_q.clear()
@@ -190,15 +478,18 @@ class AudioPipeline:
 
     def _play_one(self, seg: dict) -> None:
         if not self._ma or not self._sd:
+            _alog(f"!! 无音频设备（miniaudio={self._ma} sounddevice={self._sd}），文本被丢弃：{(seg.get('text') or '')[:30]}")
             print(f"[音频] 播报(无音频设备) {seg.get('text','')[:40]}")
             return
         import miniaudio
         import sounddevice as sd
 
+        # WAV ack 走解码同一条路（miniaudio 也认 wav）
         try:
             raw = base64.b64decode(seg.get("audio_b64", ""))
-            sf = miniaudio.decode(raw)  # mp3 → PCM(int16 array)
+            sf = miniaudio.decode(raw)  # mp3/wav → PCM(int16 array)
         except Exception as e:
+            _alog(f"!! 解码失败(1): {type(e).__name__}: {e}")
             print(f"[音频] 解码失败: {e}")
             return
         try:
@@ -207,22 +498,27 @@ class AudioPipeline:
             nch = sf.nchannels                       # miniaudio 属性：nchannels（无下划线）
             frames = _np.frombuffer(bytes(sf.samples), dtype=_np.int16).reshape(-1, nch)
         except Exception as e:
+            _alog(f"!! 解码失败(2): {type(e).__name__}: {e}")
             print(f"[音频] 解码失败: {e}")
             return
         try:
             self._cur_stream = sd.OutputStream(samplerate=sf.sample_rate, channels=nch, dtype="int16")
             self._cur_stream.start()
-            # 150ms 一块写入（write 需 2D 帧数组：逐块切片），响应打断
+            _alog(f"开始播放：{frames.shape[0]/sf.sample_rate:.1f}s {sf.sample_rate}Hz {nch}ch 文本={(seg.get('text') or '')[:30]}")
             block = 2400  # frames/block
             total = frames.shape[0]
             i = 0
             while i < total:
                 if self._abort_play:
+                    _alog("播放被中断(abort)")
                     break
                 j = min(i + block, total)
                 self._cur_stream.write(frames[i:j])
                 i = j
+            else:
+                _alog("播放完整结束")
         except Exception as e:
+            _alog(f"!! 播放失败: {type(e).__name__}: {e}")
             print(f"[音频] 播放失败: {e}")
             import traceback
 

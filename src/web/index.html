@@ -185,6 +185,7 @@ textarea{resize:vertical;min-height:64px}
 <nav>
   <button data-tab="status" class="active">系统状态</button>
   <button data-tab="chat">对话</button>
+  <button data-tab="memory">记忆</button>
   <button data-tab="models">模型接入</button>
   <button data-tab="security">安全授权</button>
   <button data-tab="identities">身份库</button>
@@ -224,6 +225,13 @@ textarea{resize:vertical;min-height:64px}
       <div id="liveSpeaker"><div class="big" style="color:var(--sub)">尚无说话</div></div>
       <div class="note" style="margin-top:6px">声纹识别（说话即认人，不看镜头也认得）</div>
     </div>
+    <div class="card"><h3>常驻 · 开机自启</h3>
+      <div class="kv"><span>状态</span><b><span class="tag gray" id="autostartTag">读取中…</span></b></div>
+      <div style="display:flex;gap:10px;margin-top:10px;align-items:center">
+        <label style="cursor:pointer"><input type="checkbox" id="autostartSwitch" onchange="toggleAutostart(this)"> 开机自动启动</label>
+      </div>
+      <div class="note" style="margin-top:6px">开启后登录 Windows 即静默拉起（大脑+感知端待机，说「小弟」唤醒）；关闭仅影响下次开机。</div>
+    </div>
   </div>
 
   <div class="panel">
@@ -238,9 +246,14 @@ textarea{resize:vertical;min-height:64px}
   <div class="panel">
     <h2>与小桌对话</h2>
     <div class="desc">
-      <b>语音</b>：按住 <span class="tag cyan">F9</span> 说话，松开识别；播报中按 <span class="tag cyan">Esc</span> 打断（需感知端在运行）。&nbsp;
+      <b>语音</b>：感知端待机时说「<span class="tag cyan">小弟</span>」唤醒（唤醒后免按键、说完自动识别）；也可以按住 <span class="tag cyan">F9</span> 说话，松开识别；播报中按 <span class="tag cyan">Esc</span> 打断。&nbsp;
       <b>文字</b>：输入框直接回车发送 —— 语音和文字走同一条链路、共享记忆。<br>
-      回复会在感知端音箱同步播报（在线时）；语音识别、声纹、人脸全部本地，仅文字理解经大模型 API。
+      回复会在感知端音箱同步播报（在线时）；语音识别、声纹、人脸、唤醒词全部本地，仅文字理解经大模型 API。
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;margin:8px 0 2px">
+      <span style="font-size:12.5px;color:var(--sub)">感知端状态</span>
+      <span class="tag gray" id="wakeStateTag">--</span>
+      <span style="font-size:12px;color:var(--sub)" id="wakeStateTip">读取中…</span>
     </div>
     <div id="chatBox" style="height:46vh;overflow-y:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel2);padding:16px;display:flex;flex-direction:column;gap:12px">
       <div class="loading">暂无对话 —— 说话或打个招呼试试</div>
@@ -418,6 +431,43 @@ desktop.ini
   </div>
 </section>
 
+<!-- ===== 记忆 ===== -->
+<section id="tab-memory">
+  <div class="panel">
+    <h2>长期记忆</h2>
+    <div class="desc">
+      小桌跨会话记住的事实 / 偏好 / 称呼 / 安排（重启不丢）。对话中它会自动记，也可以在这里手动增删。<br>
+      记忆绑定说话人：每个人的记忆相互隔离（陌生人看不到已注册成员的）；「全局」记忆对所有人生效。密码 / 证件号等敏感信息会被拒绝入库。
+    </div>
+    <div class="row" style="align-items:flex-end;flex-wrap:wrap">
+      <div style="flex:1;min-width:260px"><label>内容（一句话事实）</label>
+        <input type="text" id="memContent" placeholder="如：周五下午要开部门会 / 主人爱听纯音乐"></div>
+      <div><label>类型</label>
+        <select id="memCategory" style="min-width:110px">
+          <option value="fact">事实</option>
+          <option value="preference">偏好</option>
+          <option value="schedule">安排</option>
+          <option value="name">称呼</option>
+          <option value="other">其他</option>
+        </select></div>
+      <div><label>键（可选）</label>
+        <input type="text" id="memName" placeholder="如：称呼 / 老家" style="width:140px"></div>
+      <div><label>归属</label>
+        <select id="memOwner" style="min-width:130px"><option value="">全局（所有人）</option></select></div>
+      <button class="btn" id="btnMemAdd">添加</button>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>记忆库 <span id="memCount" style="font-size:13px;color:var(--sub);font-weight:400"></span></h2>
+    <div style="display:flex;gap:10px;margin-bottom:12px">
+      <input type="text" id="memSearch" placeholder="搜索关键词，回车过滤（空=全部）" style="flex:1;max-width:420px">
+      <button class="btn ghost" id="btnMemSearch">搜索</button>
+    </div>
+    <div id="memList" class="loading">加载中…</div>
+    <div class="note">「删除」会彻底移除该条记忆（小桌立即忘记）；对话中说「记住 xxx / 忘记 xxx」效果相同。</div>
+  </div>
+</section>
+
 <!-- ===== 值守面板 ===== -->
 <section id="tab-guard">
   <div class="panel">
@@ -504,6 +554,27 @@ document.querySelectorAll('nav button').forEach(btn=>{
   };
 });
 
+/* ---------- 常驻开关 ---------- */
+async function loadAutostart(){
+  try{
+    const d = await req('/api/autostart');
+    const tag = $('#autostartTag'), sw = $('#autostartSwitch');
+    if (!tag) return;
+    tag.textContent = d.enabled ? '已开启' : '未开启';
+    tag.className = 'tag ' + (d.enabled ? 'green' : 'gray');
+    sw.checked = d.enabled;
+  }catch(e){}
+}
+async function toggleAutostart(ev){
+  try{
+    const d = await req('/api/autostart', {method:'PUT', body: JSON.stringify({enabled: ev.checked})});
+    toast(d.enabled ? '开机自启已开启（下次开机生效）' : '开机自启已关闭');
+    const tag = $('#autostartTag');
+    tag.textContent = d.enabled ? '已开启' : '未开启';
+    tag.className = 'tag ' + (d.enabled ? 'green' : 'gray');
+  }catch(e){ toast(e.message,'err'); ev.checked = !ev.checked; }
+}
+
 /* ---------- 系统状态 ---------- */
 const MODULE_META = {
   face:      ['人脸识别', 'face'],     asr:       ['语音识别 ASR', 'asr'],
@@ -542,6 +613,22 @@ function renderStatus(){
     ? '<table><thead><tr><th>设备</th><th>状态</th><th>最近心跳</th></tr></thead><tbody>' +
       dv.map(d=>`<tr><td>${d.device_id}</td><td><span class="tag ${d.online?'green':'gray'}">${d.online?'在线':'离线'}</span></td><td style="color:var(--sub)">${d.last_seen}</td></tr>`).join('') + '</tbody></table>'
     : '<div class="loading" style="padding:10px 0">暂无设备（运行 start.ps1 后感知端自动上线）</div>';
+  // 感知端唤醒状态（待机/活跃）
+  const tag = $('#wakeStateTag'), tip = $('#wakeStateTip');
+  if (tag && tip){
+    const online0 = dv.find(d=>d.online);
+    const st = online0 && online0.st || {};
+    const audio = st.audio || '';
+    const map = {
+      standby:['待机 · 等你叫「小弟」','gray','KWS 唤醒词监听中（低耗）'],
+      awake:['活跃 · 免按键说话','green','VAD 自动收音中，说完自动识别'],
+      listening:['录音中','green','F9 按住收音'],
+      ready:['就绪','green','F9 模式（唤醒未启用）'],
+      no_mic:['无麦克风','red','检查音频输入设备'],
+    };
+    const m = map[audio] || (online0 ? [audio||'--','gray',''] : ['感知端离线','gray','运行 start.ps1 拉起感知端']);
+    tag.textContent = m[0]; tag.className = 'tag ' + m[1]; tip.textContent = m[2];
+  }
 }
 async function loadStatus(){
   try { state.status = await req('/api/status'); renderStatus(); }
@@ -1232,12 +1319,65 @@ async function saveKeys(){
   }catch(e){ toast(e.message,'err'); }
 }
 
+/* ---------- 记忆（长期记忆管理） ---------- */
+const MEM_CAT_COLOR = { fact:'cyan', preference:'green', schedule:'amber', name:'cyan', other:'gray' };
+async function loadMemories(){
+  try{
+    const box = $('#memList');
+    const kw = ($('#memSearch').value || '').trim();
+    const d = await req('/api/memories?limit=300' + (kw ? '&keyword=' + encodeURIComponent(kw) : ''));
+    const list = d.memories || [];
+    $('#memCount').textContent = list.length ? `（${list.length} 条）` : '';
+    box.innerHTML = list.length ? list.map(m=>`
+      <div class="al-item" style="border-left-color:var(--acc)">
+        <span class="tag ${MEM_CAT_COLOR[m.category]||'gray'}">${m.category_cn}</span>
+        <b>${m.owner}</b>${m.name? `<span style="color:var(--sub)">[${m.name}]</span>`:''}
+        <span style="flex:1;font-size:13px">${String(m.content).replace(/</g,'&lt;')}</span>
+        <span style="color:var(--sub);font-size:12px">${new Date(m.updated_at*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})} · 用${m.hits}次</span>
+        <button class="btn ghost" style="padding:2px 10px;font-size:12px" onclick="delMemory(${m.id})">删除</button>
+      </div>`).join('')
+      : '<div class="loading" style="padding:8px 0">还没有记忆。对话中告诉小桌“记住xxx”，或用上方表单手动添加。</div>';
+    // 成员下拉（归属）：只在列表加载时同步一次
+    try{
+      const ids = await req('/api/identities');
+      const sel = $('#memOwner');
+      const cur = sel.value;
+      sel.innerHTML = '<option value="">全局（所有人）</option>' + (ids.identities||[])
+        .map(i=>`<option value="${i.id}">${i.name.replace(/</g,'&lt;')}</option>`).join('');
+      sel.value = cur;
+    }catch(e){}
+  }catch(e){ $('#memList').textContent = '读取失败：'+e.message; }
+}
+async function addMemory(){
+  const content = $('#memContent').value.trim();
+  if (!content){ toast('内容不能为空','err'); return; }
+  try{
+    const r = await req('/api/memories', {method:'POST', body: JSON.stringify({
+      content, category: $('#memCategory').value, name: $('#memName').value.trim(),
+      identity_id: $('#memOwner').value,
+    })});
+    if (!r.ok) throw new Error(r.error||'写入失败');
+    toast(r.result || '已添加');
+    $('#memContent').value=''; $('#memName').value='';
+    loadMemories();
+  }catch(e){ toast(e.message,'err'); }
+}
+async function delMemory(id){
+  if (!confirm('删除这条记忆？小桌会立即忘记它。')) return;
+  try{ await req('/api/memories/'+id, {method:'DELETE'}); toast('已删除'); loadMemories(); }
+  catch(e){ toast(e.message,'err'); }
+}
+$('#btnMemAdd').onclick = addMemory;
+$('#btnMemSearch').onclick = loadMemories;
+$('#memSearch').addEventListener('keydown', ev=>{ if (ev.key==='Enter') loadMemories(); });
+
 /* ---------- 启动 ---------- */
-  renderPresets(); loadProviders(); loadSecurity(); loadGuards(); loadStatus(); loadIdentities(); loadChat(); loadKeys(); loadCode(); loadMcpSkills();
+  renderPresets(); loadProviders(); loadSecurity(); loadGuards(); loadStatus(); loadIdentities(); loadChat(); loadKeys(); loadCode(); loadMcpSkills(); loadMemories(); loadAutostart();
   setInterval(loadStatus, 3000);
   setInterval(loadGuards, 5000);
   setInterval(loadCode, 8000);
   setInterval(loadMcpSkills, 15000);
+  setInterval(loadMemories, 10000);
 setInterval(renderVision, 1500); renderVision();
 setInterval(loadChat, 1200);
 </script>

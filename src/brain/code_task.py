@@ -626,7 +626,8 @@ def task_detail(task_id: str) -> dict | None:
     return d
 
 
-def read_file(path: str) -> dict:
+def read_file(path: str, offset: int = 0, limit: int = 0) -> dict:
+    """读白名单文件。offset/limit（行号，1起）可选分页——大文件分段读，返回带行号。"""
     abs_p, err = check_path(path)
     if err:
         return {"ok": False, "error": err}
@@ -638,7 +639,88 @@ def read_file(path: str) -> dict:
         return {"ok": False, "error": f"读取失败: {type(e).__name__}"}
     if len(text.encode("utf-8", "ignore")) > _MAX_FILE_BYTES:
         return {"ok": False, "error": "文件过大（>300KB），暂不支持在线查看"}
-    return {"ok": True, "path": _norm(path), "bytes": len(text.encode("utf-8")), "content": text}
+    lines = text.split("\n")
+    total = len(lines)
+    if offset or limit:
+        off = max(int(offset or 1), 1)
+        lim = max(min(int(limit or 150), 400), 1)
+        seg = lines[off - 1: off - 1 + lim]
+        numbered = "\n".join(f"{off + i}|{ln}" for i, ln in enumerate(seg))
+        nxt = off + lim
+        more = f"\n（第 {nxt}-{total} 行未显示，继续读：offset={nxt}, limit={lim}）" if nxt <= total else "\n（已到文件末尾）"
+        return {"ok": True, "path": _norm(path), "bytes": len(text.encode("utf-8")),
+                "content": f"【{off}-{min(off-1+lim, total)} 行 / 共 {total} 行】\n" + numbered + more}
+    return {"ok": True, "path": _norm(path), "bytes": len(text.encode("utf-8")), "content": text, "total_lines": total}
+
+
+def list_code(path: str = "") -> dict:
+    """列代码目录索引（给 LLM 导航用）。path 空列入口，否则列白名单内子目录/文件。
+
+    只认白名单树（src/brain、src/sensor、src/web/index.html、README.md），
+    DENY_DIRS 一律拒——只读定位工具，但保持与写侧同一套边界。"""
+    rel = (path or "").strip().replace("\\", "/").lstrip("./").rstrip("/")
+    if not rel:
+        return {"ok": True, "result": (
+            "小桌代码库入口（路径一律相对项目根目录写，如 src/brain/chat.py）：\n"
+            "- src/brain/      大脑（对话/记忆/任务/工具/API/引擎）\n"
+            "- src/sensor/     感知端（音频/视觉/主循环）\n"
+            "- src/web/index.html  管理控制台\n"
+            "- README.md       项目说明\n"
+            "用 code_edit(phase='read', path=...) 读具体文件；先 list 子目录：code_dir(path='src/brain')"
+        )}
+    low = rel.lower()
+    ok_root = None
+    if low == "readme.md":
+        return {"ok": True, "result": "README.md（用 code_edit phase='read' path='README.md' 读原文）"}
+    if low in ("src/web", "src/web/"):
+        return {"ok": True, "result": (
+            "src/web/ 下可改文件只有一个：src/web/index.html（管理控制台，单文件前端）。"
+            "用 code_edit(phase='read', path='src/web/index.html') 读原文。"
+        )}
+    for a in ALLOW:
+        if a.endswith("/") and (low == a[:-1].lower() or low.startswith(a.lower())):
+            ok_root = a
+            break
+    if not ok_root:
+        return {"ok": False, "error": "不在代码白名单（可列：src/brain、src/sensor、src/web）——这些路径不允许改动也无需导航"}
+    base = (PROJECT_ROOT / rel).resolve()
+    try:
+        base.relative_to(PROJECT_ROOT.resolve())
+    except ValueError:
+        return {"ok": False, "error": "路径越界"}
+    if not base.exists():
+        return {"ok": False, "error": f"{rel} 不存在"}
+    lines, n = [], 0
+    if base.is_file():
+        try:
+            ln = base.read_text("utf-8", errors="ignore").count("\n") + 1
+        except Exception:
+            ln = 0
+        return {"ok": True, "result": f"{rel}（{ln}行）——用 code_edit(phase='read', path='{rel}') 读原文"}
+    for p in sorted(base.rglob("*")):
+        rp = p.relative_to(PROJECT_ROOT).as_posix()
+        # 跳过禁改区与 web 下非 index.html 文件（与写侧同一套边界）
+        if any(rp.lower() == d[:-1].lower() or rp.lower().startswith(d.lower()) for d in DENY_DIRS):
+            continue
+        if p.suffix.lower() == ".ps1":
+            continue
+        if rp.lower().startswith("src/web/") and p.is_file() and rp.lower() != "src/web/index.html":
+            continue
+        rel_to = p.relative_to(base).as_posix()
+        if p.is_dir():
+            lines.append(f"{rel_to}/")
+        else:
+            try:
+                kb = p.stat().st_size // 1024
+                ln = p.read_text("utf-8", errors="ignore").count("\n") + 1
+                lines.append(f"{rel_to}  ({ln}行, {kb}KB)")
+            except Exception:
+                lines.append(rel_to)
+        n += 1
+        if n >= 200:
+            lines.append("…（条目过多已截断，请列更具体的子目录）")
+            break
+    return {"ok": True, "result": f"{rel}/（{len(lines)} 项，子目录递归展开）：\n" + "\n".join(lines)}
 
 
 def set_authorized(enabled: bool) -> dict:

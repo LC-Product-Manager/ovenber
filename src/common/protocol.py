@@ -18,6 +18,7 @@ VERSION = "0.1"
 # —— 消息类型 ——
 HEARTBEAT = "heartbeat"               # 双向：在线保活
 SPEECH_EVENT = "speech_event"         # 感知→大脑：切好的语音段 + 声纹特征
+WAKE_EVENT = "wake_event"             # 感知→大脑：唤醒词命中（KWS 常驻监听）
 INTERRUPT = "interrupt"               # 感知→大脑：检测到用户插话（打断）
 FACE_EVENT = "face_event"             # 感知→大脑：人脸裁剪小图 + 框坐标
 DOA_EVENT = "doa_event"               # 感知→大脑：声源方向（二期硬件）

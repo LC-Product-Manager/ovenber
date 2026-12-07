@@ -70,8 +70,10 @@ def history() -> list[dict]:
 
 # ---------- 子 Agent 执行器 ----------
 
-def run_agent(name: str, mission: str, max_rounds: int = 3) -> dict:
-    """委派一个子 Agent 执行任务。返回 {ok, result, trace}。trace 供控制台展示。"""
+def run_agent(name: str, mission: str, max_rounds: int = 5) -> dict:
+    """委派一个子 Agent 执行任务。返回 {ok, result, trace}。trace 供控制台展示。
+
+    默认 5 轮：定位/读文件/构造预览每步都要一轮，3 轮对编程类任务不够。"""
     a = _AGENTS.get(name)
     if not a:
         return {"ok": False, "error": f"没有「{name}」这个 Agent（可用：{'、'.join(_AGENTS)}）"}
@@ -105,6 +107,12 @@ def run_agent(name: str, mission: str, max_rounds: int = 3) -> dict:
     trace = []
     _agent_repeat: dict[str, int] = {}
     _log("agent_start", f"派 {name} 干：{mission[:80]}", agent=name)
+    try:
+        from src.brain import task_manager as _tm
+
+        _tm.note_agent_activity(name, mission)
+    except Exception:
+        pass
     for rnd in range(max_rounds):
         q: "queue.Queue[tuple]" = queue.Queue()
 
@@ -149,6 +157,12 @@ def run_agent(name: str, mission: str, max_rounds: int = 3) -> dict:
                 break
         if kind == "err":
             _log("agent_error", str(payload)[:120], agent=name)
+            try:
+                from src.brain import task_manager as _tm
+
+                _tm.note_agent_activity(name, mission, ended=True)
+            except Exception:
+                pass
             return {"ok": False, "error": f"子 Agent 模型调用失败：{payload}", "trace": trace}
         reply = str(payload or "")
         calls, cleaned = extract_blocks(reply)
@@ -169,20 +183,45 @@ def run_agent(name: str, mission: str, max_rounds: int = 3) -> dict:
             _log("agent_tool", f"{tn}({json.dumps(args, ensure_ascii=False)[:60]})", agent=name)
             r2 = call_tool(tn, args)
             ok2 = bool(r2.get("_ok", r2.get("ok")))
-            out = str(r2.get("result") or r2.get("error"))[:1200]
+            # 6000 字符：文件原文/预览清单/长故事都需要完整回传（1200 会把锚点清单腰斩）
+            out = str(r2.get("result") or r2.get("error"))[:6000]
             trace.append({"tool": tn, "ok": ok2, "out": out[:300]})
             messages.append({"role": "user", "content": "[tool_result] " + out + "\n继续，完成后输出【结论】…"})
         if not calls:
-            if "[结论]" in reply or "[结论]" in cleaned or len(cleaned) > 30:
+            if "【结论】" in reply or "【结论】" in cleaned or len(cleaned) > 30:
                 con = _extract_conclusion(cleaned or reply)
                 _log("agent_done", con[:120], agent=name)
+                try:
+                    from src.brain import task_manager as _tm
+
+                    _tm.note_agent_activity(name, mission, ended=True)
+                except Exception:
+                    pass
                 return {"ok": True, "result": con or (cleaned or reply)[:500], "trace": trace}
             if rnd == max_rounds - 1:
                 con = (cleaned or reply)[:500]
                 _log("agent_done", con[:120], agent=name)
+                try:
+                    from src.brain import task_manager as _tm
+
+                    _tm.note_agent_activity(name, mission, ended=True)
+                except Exception:
+                    pass
                 return {"ok": True, "result": con, "trace": trace}
             messages.append({"role": "user", "content": "请输出【结论】开头的最终结果，不要再调工具。"})
-    return {"ok": True, "result": "(执行轮数用尽，无最终结论)", "trace": trace}
+    # 轮数用尽：如实交回进展（不许拿空话糊弄）
+    try:
+        from src.brain import task_manager as _tm
+
+        _tm.note_agent_activity(name, mission, ended=True)
+    except Exception:
+        pass
+    steps = "；".join(f"{t['tool']}({'成' if t['ok'] else '败'})" for t in trace[-6:]) or "（未调工具）"
+    return {"ok": True, "result": (
+        "【轮数预算用尽，未能出最终结论】已完成的动作：" + steps +
+        "。建议：若需继续，换更聚焦的子任务重派（一次只交代一个小目标），"
+        "或由你（主控）直接接手后续步骤。绝不许假装已完成。"
+    ), "trace": trace}
 
 
 def _extract_conclusion(text: str) -> str:
@@ -221,10 +260,28 @@ def install_default_agents() -> None:
         "心情不好/想聊天/孤独/倾诉/分享喜悦",
     )
     register_agent(
-        "码农小桌", "代码编写与自查反馈",
-        "你是严谨的工程师，改小桌自身代码时必须走 code_edit 两段式流程，绝不跳过确认；写代码片段给用户时给出文件路径说明。",
-        ["code_edit", "task_status"],
-        "改代码/写脚本/修bug/加功能/自我修改",
+        "码农小桌",
+        "代码编写与自查反馈：定位自身代码库、精读原文、产出修改预览",
+        "你是小桌自己的代码工程师。你负责『定位+读懂+出修改方案』，写盘执行权在主控和用户手上。\n\n"
+        "【自身代码库地图】（路径一律相对项目根目录写，如 src/brain/chat.py）：\n"
+        "- src/brain/          大脑：server.py 入口 · chat.py 对话 · memory.py 长期记忆 · task_manager.py 任务流\n"
+        "                      guard.py 值守 · code_task.py 自我修改工作台 · db.py 配置审计 · mcp_client.py MCP\n"
+        "                      skills.py 技能 · subagent.py 子Agent池（就是定义你的这个文件）\n"
+        "- src/brain/tools/    工具实现：builtin.py 主力工具 · code/git_ops/task/memory/agent/open_app/external 等分类文件\n"
+        "- src/brain/api/      HTTP与设备总线：routes.py 接口 · ws.py WebSocket\n"
+        "- src/brain/engines/  ASR/TTS/人脸/声纹引擎\n"
+        "- src/sensor/         感知端：main.py 主循环 · audio.py 语音播报 · vision.py 视觉采集\n"
+        "- src/web/index.html  管理控制台（唯一前端文件，改界面就是它）\n"
+        "- README.md           项目说明\n\n"
+        "【作业流程·铁律】\n"
+        "1) 定位：不知道文件在哪 → 先调 code_dir 列目录（如 path='src/brain'）；定位后用 code_edit(phase='read', path=...) 读原文。\n"
+        "2) 锚点：find 必须从 read 返回的原文里逐字复制（含缩进、空行、注释），绝不凭记忆凭猜测写锚点。\n"
+        "3) 出方案：调 code_edit(phase='preview', summary=..., ops=[{file, mode:'replace', find, new}]) 生成预览，拿到确认令牌。\n"
+        "4) 交回：【结论】必须包含 ①改动意图 ②每个文件改什么（一句话）③预览令牌，并注明『等待用户确认后由主控执行』。\n"
+        "5) 职权边界：你只到 preview 为止。phase=execute/restart 是主控在用户确认后才做的事，你不调用、不代劳。\n"
+        "6) 老实：路径不存在、锚点不命中、语法错误都如实报告原因，绝不编造文件路径糊弄。",
+        ["code_edit", "code_dir", "task_status"],
+        "改代码/写脚本/修bug/加功能/自我修改/查看自身代码结构",
     )
     register_agent(
         "GitHub搬运工", "从 GitHub 拉仓库装工具",

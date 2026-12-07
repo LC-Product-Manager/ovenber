@@ -23,3 +23,4 @@ sensor:                    # 感知端（未来整体搬去树莓派的部分）
   sample_rate: 16000
   heartbeat_sec: 5         # 心跳间隔（秒）
   ptt_key: f9              # 按住说话键：f9 | ctrl（Esc 永远是停止播报/打断）
+  wake_enabled: true       # 待机唤醒词监听（说「小弟」唤醒，模型在 models/kws/；false=仅 F9 模式）

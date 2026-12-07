@@ -20,6 +20,7 @@ import src.brain.tools.open_app  # noqa: F401  自装工具（2026-12-04）：�
 import src.brain.tools.git_ops  # noqa: F401  版本保险丝（2026-12-04）：链式触发其注册
 import src.brain.tools.task_tools  # noqa: F401  任务流工具（2026-12-04）：链式触发其注册
 import src.brain.tools.agent_tools  # noqa: F401  多Agent协作（2026-12-04）：链式触发其注册
+import src.brain.tools.memory_tools  # noqa: F401  长期记忆（2026-12-07）：链式触发其注册
 from src.common.paths import PROJECT_ROOT
 
 MUSIC_DIRS = [PROJECT_ROOT / "music", Path.home() / "Music"]
@@ -549,14 +550,24 @@ def _tool_check_stranger() -> dict:
 
 
 # ============================================================
+# 4e) code_dir —— 代码库目录导航（只读，给码农小桌/主控找文件用）
+# ============================================================
+
+def _tool_code_dir(path: str = "") -> dict:
+    from src.brain import code_task
+
+    return code_task.list_code(path or "")
+
+
+# ============================================================
 # 4d) code_edit —— 自我修改工作台入口（授权→预览→确认写盘→同意重启→回滚）
 # ============================================================
 
-def _tool_code_edit(phase: str = "status", summary: str = "", ops: list | None = None, token: str = "", path: str = "") -> dict:
+def _tool_code_edit(phase: str = "status", summary: str = "", ops: list | None = None, token: str = "", path: str = "", offset: int = 0, limit: int = 0) -> dict:
     """
     phase:
       status          查看授权开关与最近任务（含等待确认/等待重启的任务）
-      read            读一个白名单文件的当前内容（构造 find 锚点用，返回原文）
+      read            读白名单文件（offset/limit 可按行分页，find 锚点用）
       preview         提交修改清单，返回改动预览+预览令牌（需管理页开启授权）
       execute         用户明确同意后，带令牌写盘；返回重启令牌，停在“等重启”
       restart         用户同意重启后，带重启令牌调度重启
@@ -567,15 +578,21 @@ def _tool_code_edit(phase: str = "status", summary: str = "", ops: list | None =
 
     ph = (phase or "status").strip().lower()
     if ph == "read":
-        r = code_task.read_file(path or "")
+        r = code_task.read_file(path or "", int(offset or 0), int(limit or 0))
         if not r.get("ok"):
             return r
         content = r["content"]
+        if offset or limit:
+            return {"ok": True, "result": content, "note": (
+                f"{r['path']} 分页内容（行号在每行开头，格式 行号|内容）。"
+                "find 锚点从可见行里逐字复制，不含行号前缀和竖线。")}
         if len(content) > 5200:
             # 头 60% + 尾 40% 拼接：改文件末尾时 LLM 也看得到结尾锚点
             head, tail = content[:3100], content[-1900:]
             content = head + "\n…（中间段落省略…）\n" + tail
-            note = "文件较长，中间段落已省略；find 锚点必须取自本回复可见部分"
+            note = (f"文件较长（共 {r.get('total_lines', '?')} 行），中间段落已省略。"
+                    "要改中段的锚点，用 offset/limit 分页读（如 offset=100, limit=80，行号从 1 开始）。"
+                    "find 锚点必须取自本回复可见部分。")
         else:
             note = "find 锚点必须逐字取自本回复"
         return {"ok": True, "result": content, "note": f"{r['path']}（{r['bytes']} 字节）。{note}"}
@@ -1006,13 +1023,20 @@ register(
     _tool_check_stranger,
 )
 register(
-    "code_edit", "修改小桌自己的代码（Phase7 自我修改）。流程固定：phase=preview 拿清单+令牌→复述给用户要确认→用户同意后 phase=execute+token 写盘→**必须单独问用户是否现在重启**，同意才 phase=restart+返回的重启令牌，用户说先不用则 phase=decline_restart。用户要求撤销时 phase=rollback。锚点 find 必须与当前文件逐字一致（含缩进），改前可先让我报状态或查文件。授权开关在管理窗口「编程」页。",
+    "code_edit", "修改小桌自己的代码（Phase7 自我修改）。流程固定：phase=preview 拿清单+令牌→复述给用户要确认→用户同意后 phase=execute+token 写盘→**必须单独问用户是否现在重启**，同意才 phase=restart+返回的重启令牌，用户说先不用则 phase=decline_restart。用户要求撤销时 phase=rollback。read 阶段支持 offset/limit 按行分页（行长这样：123|内容，锚点不带行号前缀）；长文件改中段必须先分页读到锚点原文。改前可先用 code_dir 定位。授权开关在管理窗口「编程」页。",
     {"phase": "status|read|preview|execute|restart|decline_restart|rollback",
      "summary": "本次修改目的（一句话）",
      "ops": "改动列表 [{file, mode: replace|create, find, new, note?, replace_all?}]，find 为文件里逐字一致的锚点",
      "token": "preview/execute/restart 阶段的令牌",
-     "path": "read 阶段要读的白名单文件路径"},
+     "path": "read 阶段要读的白名单文件路径",
+     "offset": "read 分页起始行号（1 起，可选）；需读中段时用",
+     "limit": "read 分页行数（可选，默认 150，最大 400）"},
     _tool_code_edit, dangerous=True,
+)
+register(
+    "code_dir", "查看小桌自身代码库的目录结构（只读导航）。不知道目标文件在哪、或想了解代码库组成时先用它；path 空列四大入口，也可写如 src/brain、src/brain/tools、src/sensor 列对应子树。文件路径一律相对项目根目录（如 src/brain/chat.py）。",
+    {"path": "要列的目录（可空=入口概览）"},
+    _tool_code_dir, dangerous=False,
 )
 register(
     "organize_desktop", "整理桌面/下载目录的文件（按类型归类到「整理」文件夹）。危险操作：必须先 phase=preview 获得token，用户确认后才能 phase=execute",

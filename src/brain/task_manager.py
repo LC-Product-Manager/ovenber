@@ -1,8 +1,13 @@
 # -*- coding: utf-8 -*-
-"""任务管理中心（Phase 1 · Step 10）。
+"""任务管理中心（Phase 1 · Step 10；2026-12-07 增补工作汇报）。
 
 流程：判断（task_start：能做给方案/做不了给原因+备选）→ 用户确认（task_confirm）
-→ 执行（每步 task_progress 汇报）→ 结束（task_finish：成功/失败都主动播报）。
+→ 执行（每步 task_progress 汇报）→ 结束（task_finish：成败都主动播报）。
+
+单任务纪律（用户 2026-12-07 定）：一次只跑一个任务，不搞并行；
+但收尾后留完成史与 Agent 活动记录，支撑「工作情况汇报」四问四答：
+    有没有正在执行的任务 / 哪些任务在执行（哪个 Agent 在干什么）
+    / 哪些任务已完成 / 哪些任务出问题无法解决 + 建议
 
 监控（零 token 的硬保障，后台线程每 60s tick）：
     · 停滞检测：executing 且 150s 无进展 → 标记 stuck + TTS 主动提醒用户
@@ -25,11 +30,15 @@ REPEAT_MAX = 3           # 同参重复调用拦截阈值
 _MAX_STEPS = 60
 
 _LOCK = threading.Lock()
-_task: dict | None = None            # 当前活跃任务（一次一个）
+_task: dict | None = None            # 当前活跃任务（一次一个：waiting_confirm/executing）
+_finished: list[dict] = []           # 完成史（最近 _MAX_FIN 条，汇报"已完成"用）
+_MAX_FIN = 30
 _last_tool: tuple[str, str, int] = ("", "", 0)   # (name, args_json, streak)
 _notice: str = ""                    # 待带给 LLM 的通知（一次性消费）
 _report_queued: str = ""             # 待向用户播报的结束语
 _seq = 0
+_agent_acts: list[dict] = []         # 子Agent 活动（汇报"哪个agent在干什么"用）
+_MAX_ACTS = 40
 
 _STATUS_CN = {
     "waiting_confirm": "待确认", "executing": "执行中",
@@ -46,7 +55,7 @@ def _new_id() -> str:
 # ---------- 生命周期 ----------
 
 def start(desc: str, can_do: str, reason: str, plan: str, missing: str) -> dict:
-    """LLM 前置判断落库。can_do: yes|partial|no。"""
+    """LLM 前置判断落库。can_do: yes|partial|no。单任务：有任务挡新登记。"""
     global _task, _notice
     with _LOCK:
         if _task and _task["status"] == "waiting_confirm":
@@ -112,9 +121,20 @@ def abandon() -> dict:
         _task["status"] = "abandoned"
         _task["finished"] = time.time()
         d = _task["desc"][:40]
-        db.log_event("task_abandoned", {"desc": d})
-        _task = None
+        _retire_locked(_task)
+    db.log_event("task_abandoned", {"desc": d})
     return {"ok": True, "result": f"任务「{d}」已放弃，把放弃决定如实告诉用户。"}
+
+
+def _retire_locked(t: dict) -> None:
+    """任务收尾出池入史（持锁调用）。"""
+    global _task, _last_tool
+    if _task is t:
+        _task = None
+        _last_tool = ("", "", 0)
+    t["ended"] = time.time()
+    _finished.append(t)
+    del _finished[:-_MAX_FIN]
 
 
 def progress(note: str = "") -> dict:
@@ -146,7 +166,7 @@ def progress(note: str = "") -> dict:
 
 
 def finish(ok: bool, summary: str = "") -> dict:
-    global _task, _report_queued
+    global _report_queued
     with _LOCK:
         if not _task or _task["status"] != "executing":
             return {"ok": False, "error": "没有执行中的任务可结束"}
@@ -156,7 +176,7 @@ def finish(ok: bool, summary: str = "") -> dict:
         t["result"] = (summary or "")[:300]
         db.log_event("task_finished", {"id": t["id"], "ok": bool(ok), "summary": t["result"][:100]})
         dur = int(t["finished"] - t["started"])
-        _task = None
+        _retire_locked(t)
     say = (
         f"任务完成了！「{t['desc'][:50]}」历时约 {dur//60} 分 {dur%60} 秒。{t['result']}"
         if ok else
@@ -165,6 +185,28 @@ def finish(ok: bool, summary: str = "") -> dict:
     _report_queued = say
     _tts_say(say[:120])
     return {"ok": True, "result": say + "\n把这段汇报自然地讲给用户（成功也要讲做成什么了）。"}
+
+
+# ---------- 子Agent 活动记录（汇报"哪个agent在干什么"用） ----------
+
+def note_agent_activity(agent: str, mission: str, ended: bool = False) -> None:
+    """subagent.py 委派时调用：agent+mission 入册；ended=True 标记该 Agent 最近一单收工。"""
+    with _LOCK:
+        if ended:
+            for a in reversed(_agent_acts):
+                if a["agent"] == agent and not a.get("end"):
+                    a["end"] = time.time()
+                    break
+        else:
+            _agent_acts.append({"ts": time.time(), "agent": agent, "mission": mission[:80]})
+            del _agent_acts[:-_MAX_ACTS]
+
+
+def agent_activity(minutes: int = 30) -> list[dict]:
+    """最近 N 分钟 Agent 活动（end 为空 = 还在干）。"""
+    cutoff = time.time() - minutes * 60
+    with _LOCK:
+        return [dict(a) for a in _agent_acts if a["ts"] >= cutoff]
 
 
 # ---------- 监控与防死循环（chat.py 钩子） ----------
@@ -295,6 +337,59 @@ def take_report() -> str:
     r = _report_queued
     _report_queued = ""
     return r
+
+
+# ---------- 工作汇报（用户问：你在干什么/工作情况/任务怎么样了） ----------
+
+def report_work() -> dict:
+    """四问四答：有没有在执行的 / 哪些在执行（哪个 Agent 在干什么）/ 已完成 / 卡住+建议。"""
+    now = time.time()
+    with _LOCK:
+        t = _task
+        stuck_now = bool(t and t["status"] == "executing" and t.get("stuck_note"))
+        fin = list(reversed(_finished[-5:]))
+        acts = [dict(a) for a in _agent_acts if now - a["ts"] < 1800]     # 最近半小时
+        alive_agents = [a for a in acts if not a.get("end")]
+        fin_failed = [x for x in _finished if x["status"] == "failed"]    # 问题任务（含历史）
+
+    parts = []
+    # 1) 有没有正在执行
+    if t and t["status"] == "executing":
+        dur = int(now - t.get("started", 0))
+        line = f"【正在执行（1 个）】\n· {t['desc'][:60]}（{t['id']}，已跑 {dur//60} 分 {dur%60} 秒，"
+        line += f"工具调用 {t['tool_calls']}/{TOOL_BUDGET} 次"
+        if t.get("stuck_note"):
+            line += f"，⚠ {t['stuck_note']}"
+        line += "）"
+        if t["steps"]:
+            line += "\n  最近动作：" + "；".join(x.split("|", 1)[1].strip() for x in t["steps"][-3:])
+        parts.append(line)
+    else:
+        parts.append("【正在执行】没有 —— 当前空闲")
+    # 2) 哪个 Agent 在干活
+    if alive_agents:
+        parts.append("【Agent 干活中】\n" + "\n".join(
+            f"· {a['agent']}：{a['mission'][:60]}" for a in alive_agents))
+    # 3) 已完成（最近 5 条，含成败）
+    if fin:
+        parts.append("【最近做完】\n" + "\n".join(
+            f"· {x['desc'][:50]} → {_STATUS_CN.get(x['status'], x['status'])}"
+            + (f"：{x.get('result', '')[:80]}" if x.get("result") else "")
+            for x in fin))
+    else:
+        parts.append("【最近做完】暂无历史记录")
+    # 4) 出问题无法解决 + 建议
+    if stuck_now:
+        parts.append(
+            f"【出问题了】任务「{t['desc'][:50]}」{t.get('stuck_note', '')}，我这边暂时没辙。\n"
+            f"建议：①让我换思路重试一次 ②直接放弃这项（task_abandon）③你人工处理，我打下手")
+    if fin_failed:
+        parts.append("【曾失败的】\n" + "\n".join(
+            f"· {x['desc'][:50]}：{x.get('result', '')[:100] or '详见任务记录'}"
+            for x in reversed(fin_failed[-3:])))
+    body = "\n\n".join(parts)
+    tip = "\n\n（把以上内容用口语化的话讲给用户：先一句总况，再分头说，卡住的必须给建议选项。）"
+    return {"ok": True, "result": body, "running": bool(t and t["status"] == "executing"), "stuck": stuck_now}
 
 
 def wake_monitor() -> None:
