@@ -178,6 +178,109 @@ def _load_config() -> dict:
         return {"mcpServers": {}}
 
 
+def _save_config(cfg: dict) -> None:
+    """写回 config/mcp.json（无 BOM；PowerShell 直读也能 json.loads）。"""
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
+
+
+def _connect_one(name: str) -> dict:
+    """连接单个服务器并注册其工具（startup / 添加 / 启用时共用）。"""
+    from src.brain.tools.registry import register
+
+    cfg = _load_config().get("mcpServers") or {}
+    c = cfg.get(name)
+    if not isinstance(c, dict) or not c.get("enabled"):
+        return {"ok": False, "error": f"服务器 {name} 未启用或配置缺失"}
+    if name in _servers and _servers[name].proc and _servers[name].proc.poll() is None:
+        s = _servers[name]
+    else:
+        s = _Server(name, c)
+        _servers[name] = s
+    try:
+        tools = s.connect()
+    except Exception as e:
+        db.log_event("mcp_connect_failed", {"server": name, "e": str(e)[:120]})
+        return {"ok": False, "error": str(e)[:160], "tools": 0}
+    for t in tools:
+        tname = f"mcp_{name}_{t.get('name', 'tool')}"
+        desc = (t.get("description") or f"MCP 服务器 {name} 的工具")[:200]
+        schema = (t.get("inputSchema") or {}).get("properties") or {}
+        args_hint = {k: str(v.get("description") or v.get("type", "参数")) for k, v in schema.items()}
+        register(tname, desc, args_hint, _make_caller(name, t.get("name", "")), dangerous=False)
+    db.log_event("mcp_connected", {"server": name, "tools": len(tools)})
+    return {"ok": True, "tools": len(tools)}
+
+
+def add_server(name: str, command: str, args, env) -> dict:
+    """表单/对话添加一个 MCP 服务器：写配置 → 立即连接注册。"""
+    import re as _re
+
+    n = _re.sub(r"[^\w\u4e00-\u9fff-]+", "-", (name or "").strip()).strip("-")[:40]
+    cmd = (command or "").strip()
+    if not n:
+        return {"ok": False, "error": "服务器名不能为空"}
+    if not cmd:
+        return {"ok": False, "error": "command 不能为空（如 npx / uvx / python 的启动命令）"}
+    cfg = _load_config()
+    servers = cfg.setdefault("mcpServers", {})
+    if n in servers:
+        return {"ok": False, "error": f"已存在同名服务器 {n}（要改先删掉旧的）"}
+    servers[n] = {
+        "enabled": True,
+        "command": cmd,
+        "args": [str(a).strip() for a in (args or []) if str(a).strip()],
+        "env": {str(k): str(v) for k, v in (env or {}).items()},
+    }
+    _save_config(cfg)
+    db.log_event("mcp_added", {"server": n, "command": cmd[:60]})
+    r = _connect_one(n)
+    if r.get("ok"):
+        return {"ok": True, "result": f"MCP 服务器「{n}」已添加并连接成功，桥接 {r['tools']} 个工具（工具名 mcp_{n}_<工具>）。"}
+    return {"ok": True, "result": (
+        f"MCP 服务器「{n}」配置已保存，但连接没成：{r.get('error', '')}。"
+        f"常见原因：命令不在 PATH / 需要下载依赖（npx/uvx 首跑慢）/ 参数写错。配置已留底，修好后去管理页重启它。")}
+
+
+def remove_server(name: str) -> dict:
+    n = (name or "").strip()
+    cfg = _load_config()
+    servers = cfg.get("mcpServers") or {}
+    if n not in servers:
+        return {"ok": False, "error": f"没有服务器 {n}"}
+    s = _servers.get(n)
+    if s:
+        s.stop()
+        _servers.pop(n, None)
+    servers.pop(n)
+    cfg["mcpServers"] = servers
+    _save_config(cfg)
+    db.log_event("mcp_removed", {"server": n})
+    return {"ok": True, "result": f"MCP 服务器「{n}」已删除（已连接的话也停了）。"}
+
+
+def set_server_enabled(name: str, enabled: bool) -> dict:
+    n = (name or "").strip()
+    cfg = _load_config()
+    servers = cfg.get("mcpServers") or {}
+    if n not in servers:
+        return {"ok": False, "error": f"没有服务器 {n}"}
+    servers[n]["enabled"] = bool(enabled)
+    cfg["mcpServers"] = servers
+    _save_config(cfg)
+    db.log_event("mcp_toggled", {"server": n, "enabled": bool(enabled)})
+    if not enabled:
+        s = _servers.get(n)
+        if s:
+            s.stop()
+            _servers.pop(n, None)
+        return {"ok": True, "result": f"MCP 服务器「{n}」已停用（工具调用会如实报未加载）"}
+    r = _connect_one(n)
+    if r.get("ok"):
+        return {"ok": True, "result": f"MCP 服务器「{n}」已启用并连接成功，桥接 {r['tools']} 个工具"}
+    return {"ok": True, "result": f"MCP 服务器「{n}」已启用但连接失败：{r.get('error', '')}（可稍后重试）"}
+
+
 def startup() -> dict:
     """扫描配置，把 enabled 的服务器连上并桥接注册。返回状态摘要。"""
     from src.brain.tools.registry import register

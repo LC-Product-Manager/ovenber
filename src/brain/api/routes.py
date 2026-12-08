@@ -883,6 +883,39 @@ def mcp_state():
     return _mcp.state()
 
 
+class McpAddBody(BaseModel):
+    name: str
+    command: str
+    args: List[str] = Field(default_factory=list)
+    env: dict = Field(default_factory=dict)
+
+
+class McpToggleBody(BaseModel):
+    enabled: bool
+
+
+@router.post("/api/mcp")
+def mcp_add(b: McpAddBody):
+    """表单添加 MCP 服务器：写配置 → 立即连接注册工具。"""
+    r = _mcp.add_server(b.name, b.command, b.args, b.env)
+    if not r.get("ok") and "error" in r:
+        raise HTTPException(400, r["error"])
+    return r
+
+
+@router.put("/api/mcp/{name}")
+def mcp_toggle(name: str, b: McpToggleBody):
+    return _mcp.set_server_enabled(name, b.enabled)
+
+
+@router.delete("/api/mcp/{name}")
+def mcp_delete(name: str):
+    r = _mcp.remove_server(name)
+    if not r.get("ok"):
+        raise HTTPException(404, r.get("error", "删除失败"))
+    return r
+
+
 class SkillToggleBody(BaseModel):
     name: str
     enabled: bool
@@ -896,3 +929,9 @@ def skills_state():
 @router.put("/api/skills/toggle")
 def skills_toggle(b: SkillToggleBody):
     return _skills.set_enabled(b.name, b.enabled)
+
+
+@router.delete("/api/skills/{name}")
+def skills_delete(name: str):
+    """卸载技能：目录移到 .temp/uninstalled_skills（可救回）。"""
+    return _skills.remove(name)

@@ -332,15 +332,28 @@ textarea{resize:vertical;min-height:64px}
   </div>
   <div class="panel">
     <h2>MCP 服务器</h2>
-    <div class="desc">MCP（Model Context Protocol）标准化外部工具服务器：在 <b>config/mcp.json</b> 里填好命令行（与主流 mcpServers 格式兼容）并把 enabled 改 true，重启后其工具会自动桥接进小桌工具表（名字前缀 mcp_）。修改配置后需重启服务生效。</div>
+    <div class="desc">MCP（Model Context Protocol）标准化外部工具服务器：填好启动命令即可接入，其工具自动桥接进小桌工具表（名字前缀 mcp_）。添加后立即连接，无需重启。</div>
+    <div class="row" style="align-items:flex-end;flex-wrap:wrap;margin-bottom:12px">
+      <div><label>名称</label>
+        <input type="text" id="mcpName" placeholder="如 weather" style="width:110px"></div>
+      <div style="flex:1;min-width:200px"><label>启动命令</label>
+        <input type="text" id="mcpCommand" placeholder="如 npx / uvx / python（不含参数）"></div>
+      <div style="flex:1;min-width:220px"><label>参数（空格分隔）</label>
+        <input type="text" id="mcpArgs" placeholder="如 -y @mcp/weather --port 8080"></div>
+      <button class="btn" id="btnMcpAdd">添加</button>
+    </div>
     <div id="mcpList" class="loading">读取中…</div>
-    <div class="note">示例已预置：echo-test（自检用）、filesystem、博查搜索（需填 Key）。</div>
+    <div class="note">常用：npx（Node 服务器）/ uvx（Python 服务器）；参数按官方文档抄。连接失败会留配置、提示原因，修好后点卡片上的启用按钮重试。</div>
   </div>
   <div class="panel">
     <h2>技能（skills/）</h2>
-    <div class="desc">每个技能是 skills/<名字>/SKILL.md（front-matter 写触发场景，正文写执行指令）。目录常驻对话提示，小桌匹配到场景后自己调 load_skill 取回正文照办；开关只存本机。</div>
+    <div class="desc">每个技能是 skills/<名字>/SKILL.md（front-matter 写触发场景，正文写执行指令）。目录常驻对话提示，小桌匹配到场景后自己调 load_skill 取回正文照办。</div>
+    <div style="display:flex;gap:10px;margin-bottom:12px;align-items:center;flex-wrap:wrap">
+      <span class="tag cyan" style="font-size:12px">对话式安装</span>
+      <span style="font-size:12.5px;color:var(--sub)">对小桌说「装上这个技能：<GitHub 地址>」或直接把 SKILL.md 全文贴给它，即可自动安装；说「删掉xx技能」即可卸载。</span>
+    </div>
     <div id="skillList" class="loading">读取中…</div>
-    <div class="note">新建技能：建文件夹 + 写 SKILL.md 保存即入列；删除同理。</div>
+    <div class="note">删除的技能备份在 .temp/uninstalled_skills/，可找回；管理页的删除与对话卸载等效。</div>
   </div>
 </section>
 
@@ -815,15 +828,17 @@ async function loadMcpSkills(){
     const box = $('#mcpList');
     const names = Object.keys(sv);
     if (!names.length){
-      box.innerHTML = '<div class="loading" style="padding:8px 0">还没有配置。去 config/mcp.json 加一个 mcpServers 条目。</div>';
+      box.innerHTML = '<div class="loading" style="padding:8px 0">还没有 MCP 服务器。用上方表单添加（例如：名字 echo-test，命令 python，参数 -m mcp_servers.echo_mcp_server），或对话里让我帮忙配置。</div>';
     } else {
       box.innerHTML = names.map(n=>{
         const s = sv[n];
         const tag = s.enabled ? (s.alive ? '<span class="tag green">已连接</span>' : '<span class="tag amber">未连接</span>') : '<span class="tag gray">未启用</span>';
         const tools = (s.tools||[]).map(t=>`<span class="tag cyan" style="margin:2px 4px 2px 0">mcp_${n}_${t.name}</span>`).join('');
-        return `<div class="al-item" style="border-left-color:${s.alive?'var(--ok)':'var(--line)'}">
-          <span class="al-t">${n}</span><b>${s.command||''}</b>${tag}
-          <span style="color:var(--sub);font-size:12px;flex:1">${s.error? '⚠ '+s.error : ''}</span></div>
+        return `<div class="al-item" style="border-left-color:${s.alive?'var(--ok)':'var(--line)'};align-items:center">
+          <span class="al-t">${n}</span><b style="font-size:12px">${s.command||''}</b>${tag}
+          <span style="color:var(--sub);font-size:12px;flex:1">${s.error? '⚠ '+s.error : ''}</span>
+          <button class="btn ghost" style="padding:2px 10px;font-size:12px" onclick="mcpToggle('${n}', ${!s.enabled})">${s.enabled?'停用':'启用'}</button>
+          <button class="btn ghost" style="padding:2px 10px;font-size:12px;color:var(--warn)" onclick="mcpDelete('${n}')">删除</button></div>
           ${tools?'<div style="margin:-4px 0 8px 14px">'+tools+'</div>':''}`;
       }).join('');
     }
@@ -833,20 +848,53 @@ async function loadMcpSkills(){
     const box = $('#skillList');
     const list = s.skills || [];
     box.innerHTML = list.length ? list.map(k=>`
-      <div class="al-item" style="border-left-color:${k.enabled?'var(--acc)':'var(--line)'}">
+      <div class="al-item" style="border-left-color:${k.enabled?'var(--acc)':'var(--line)'};align-items:center">
         <b>${k.name}</b>
         <span class="tag ${k.enabled?'green':'gray'}">${k.enabled?'已启用':'已停用'}</span>
         <span style="color:var(--sub);font-size:12px;flex:1">${k.trigger||k.description||''}</span>
         <label style="cursor:pointer"><input type="checkbox" ${k.enabled?'checked':''} onchange="toggleSkill('${k.name}', this)"> 启用</label>
+        <button class="btn ghost" style="padding:2px 10px;font-size:12px;color:var(--warn)" onclick="skillDelete('${k.name}')">删除</button>
       </div>`).join('')
-      : '<div class="loading" style="padding:8px 0">skills/ 目录还没有技能，可参照 skills/README.md 新建。</div>';
+      : '<div class="loading" style="padding:8px 0">还没有技能。对话里发 GitHub 地址或 SKILL.md 全文即可安装；格式见 skills/README.md。</div>';
   }catch(e){ $('#skillList').textContent = '读取失败：'+e.message; }
+}
+async function mcpAdd(){
+  const name = $('#mcpName').value.trim();
+  const command = $('#mcpCommand').value.trim();
+  const args = $('#mcpArgs').value.trim();
+  if (!name || !command){ toast('名称和命令必填','err'); return; }
+  try{
+    const r = await req('/api/mcp', {method:'POST', body: JSON.stringify({
+      name, command, args: args ? args.split(/\s+/) : [],
+    })});
+    toast(r.result || '已添加');
+    $('#mcpName').value=''; $('#mcpCommand').value=''; $('#mcpArgs').value='';
+    loadMcpSkills();
+  }catch(e){ toast(e.message,'err'); }
+}
+async function mcpToggle(name, enabled){
+  try{
+    const r = await req('/api/mcp/'+encodeURIComponent(name), {method:'PUT', body: JSON.stringify({enabled})});
+    toast(r.result || (enabled?'已启用':'已停用'));
+    loadMcpSkills();
+  }catch(e){ toast(e.message,'err'); loadMcpSkills(); }
+}
+async function mcpDelete(name){
+  if (!confirm(`删除 MCP 服务器「${name}」？其工具将不可用。`)) return;
+  try{ await req('/api/mcp/'+encodeURIComponent(name), {method:'DELETE'}); toast('已删除'); loadMcpSkills(); }
+  catch(e){ toast(e.message,'err'); }
+}
+async function skillDelete(name){
+  if (!confirm(`删除技能「${name}」？（备份到 .temp，可找回）`)) return;
+  try{ const r = await req('/api/skills/'+encodeURIComponent(name), {method:'DELETE'}); toast(r.result||'已删除'); loadMcpSkills(); }
+  catch(e){ toast(e.message,'err'); }
 }
 async function toggleSkill(name, ev){
   try{ await req('/api/skills/toggle', {method:'PUT', body: JSON.stringify({name, enabled: ev.checked})});
        toast(ev.checked?'技能已启用':'技能已停用'); }
   catch(e){ toast(e.message,'err'); ev.checked = !ev.checked; }
 }
+$('#btnMcpAdd').onclick = mcpAdd;
 
 $('#guardVoice').onchange = async ev=>{
   try{ await req('/api/guard',{method:'PUT',body:JSON.stringify({voice_alert: ev.target.checked})});
