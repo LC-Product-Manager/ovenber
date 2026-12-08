@@ -5,6 +5,7 @@ Phase 0：心跳保活 + 事件审计；Phase 1 各管线在此订阅 speech_eve
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 
@@ -315,8 +316,10 @@ async def device_endpoint(ws: WebSocket):
     await ws.accept()
     try:
         _LOOP = _LOOP or asyncio.get_running_loop()
-    except Exception:
-        pass
+    except Exception as e:
+        # 2026-12-08 实锤教训：这里曾因缺 import asyncio 抛 NameError 被吞，_LOOP 永远 None，
+        # 导致所有工具线程跨循环投递（_ensure_camera/sync_send 等）瞬间失败。失败必须留痕。
+        db.log_event("loop_set_fail", {"error": f"{type(e).__name__}: {e}", "loop": bool(_LOOP)})
     hub.register(device_id, ws)
     db.log_event("device_connected", {"device_id": device_id})
     try:
@@ -341,11 +344,31 @@ async def device_endpoint(ws: WebSocket):
                 # 用户随后的语音段走 speech_event 正常对话（感知端 VAD 自动收音已开启）。
                 db.log_event("wake_event", {"device_id": device_id, "kw": (msg.get("data") or {}).get("keyword", "")})
                 print("[大脑] 唤醒词命中，感知端已应答，等用户说话")
+                try:
+                    from src.brain.api.sse import broadcast
+
+                    broadcast("wake", {"kw": (msg.get("data") or {}).get("keyword", "")})
+                except Exception:
+                    pass
+            elif t == protocol.AUDIO_LEVEL:
+                # 感知端实时播放电平 → SSE（桌宠光球波纹可视化；30Hz 小包直传）
+                try:
+                    from src.brain.api.sse import broadcast
+
+                    broadcast("level", {"v": (msg.get("data") or {}).get("v", 0.0)})
+                except Exception:
+                    pass
             elif t == protocol.INTERRUPT:
                 from src.brain import chat as _chat
 
                 _chat.interrupt(device_id)
                 await ws.send_text(json.dumps(protocol.make(protocol.TTS_STOP, "brain"), ensure_ascii=False))
+                try:
+                    from src.brain.api.sse import broadcast
+
+                    broadcast("tts_stop", {})
+                except Exception:
+                    pass
             elif t == protocol.ASR_RESULT:
                 pass
             else:

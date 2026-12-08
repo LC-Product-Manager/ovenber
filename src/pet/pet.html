@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>小桌对话</title>
+<style>
+:root{
+  --acc:#26c6da; --acc2:#3b82f6; --ok:#2dd4a7; --warn:#ffb454; --err:#ff6b6b;
+  --txt:#d6e4fb; --sub:#7f94b8; --line:#1b2c49;
+  --lv:0;                       /* 说话音量 0~1（SSE 驱动顶栏小光球） */
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#0d1224;
+  font-family:"Microsoft YaHei","Segoe UI",system-ui,sans-serif;
+  color:var(--txt);user-select:none;-webkit-user-select:none}
+#app{width:100vw;height:100vh;display:flex;flex-direction:column;
+  background:linear-gradient(180deg,#101938 0%,#0b1228 100%)}
+
+/* ===== 顶栏（拖动区） ===== */
+#chatHead{display:flex;align-items:center;gap:9px;padding:11px 12px 10px;
+  border-bottom:1px solid var(--line);cursor:grab;background:rgba(16,26,56,.75)}
+#chatHead:active{cursor:grabbing}
+#miniOrb{width:30px;height:30px;border-radius:50%;flex-shrink:0;
+  background:radial-gradient(circle at 42% 38%, #fff 0%, #ffd7ea 16%, #ff5287 34%, #8238c9 58%, #1c7a8c 82%, #085f63 100%);
+  transform:scale(calc(1 + var(--lv)*.14));
+  filter:brightness(calc(1 + var(--lv)*.55)) drop-shadow(0 0 calc(3px + var(--lv)*10px) rgba(38,198,218,.8))}
+#headTitle{font-size:13.5px;font-weight:700}
+#headChip{font-size:10.5px;padding:1px 8px;border-radius:10px;border:1px solid var(--line);
+  color:var(--sub);background:rgba(10,16,32,.9)}
+#headChip.on{color:var(--ok);border-color:#1d4d40}
+#headIcon{margin-left:auto;display:flex;gap:6px}
+.hbtn{width:26px;height:26px;border-radius:7px;border:1px solid var(--line);
+  background:rgba(10,16,32,.9);color:var(--sub);font-size:13px;cursor:pointer;
+  display:flex;align-items:center;justify-content:center;line-height:1;font-family:inherit}
+.hbtn:hover{color:var(--acc);border-color:var(--acc)}
+
+/* ===== 消息区 ===== */
+#msgs{flex:1;overflow-y:auto;padding:12px 12px 6px;display:flex;
+  flex-direction:column;gap:10px;scrollbar-width:thin}
+#msgs::-webkit-scrollbar{width:5px}
+#msgs::-webkit-scrollbar-thumb{background:#24365a;border-radius:3px}
+.msg{display:flex;flex-direction:column;max-width:88%}
+.msg.me{align-self:flex-end;align-items:flex-end}
+.msg.ai{align-self:flex-start;align-items:flex-start}
+.msg .who{font-size:10px;color:var(--sub);margin:0 6px 3px;display:flex;gap:5px;align-items:center}
+.msg .bub{border-radius:11px;padding:8px 12px;font-size:12.5px;line-height:1.65;
+  word-break:break-word;white-space:pre-wrap}
+.msg.me .bub{background:linear-gradient(135deg,#1d4a55,#1a3a5c);border:1px solid #2a5a66;
+  border-top-right-radius:3px;color:#eafcff}
+.msg.ai .bub{background:#101b30;border:1px solid var(--line);border-top-left-radius:3px;color:#dbe7ff}
+.msg .bub .tool{font-family:Consolas,monospace;font-size:11px;color:#9fe8d5}
+.sysline{font-size:11px;color:var(--sub);text-align:center;padding:2px 0;align-self:center}
+.sysline .tool{font-family:Consolas,monospace;font-size:11px;color:#9fe8d5}
+
+/* ===== 输入区 ===== */
+#chatFoot{display:flex;gap:8px;padding:10px 12px 12px;border-top:1px solid var(--line);
+  background:rgba(10,18,38,.6)}
+#chatInput{flex:1;background:#0a1122;border:1px solid var(--line);border-radius:9px;
+  color:var(--txt);padding:8px 11px;font-size:12.5px;outline:none;font-family:inherit}
+#chatInput:focus{border-color:var(--acc)}
+#btnSend{background:linear-gradient(135deg,var(--acc),var(--acc2));border:none;border-radius:9px;
+  color:#04121c;font-weight:700;font-size:12.5px;padding:0 16px;cursor:pointer;font-family:inherit}
+#btnSend:hover{filter:brightness(1.12)}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="chatHead">
+    <div id="miniOrb"></div>
+    <span id="headTitle">小桌</span>
+    <span id="headChip">连接中…</span>
+    <div id="headIcon">
+      <button class="hbtn" id="btnConsole" title="打开管理控制台">⌂</button>
+      <button class="hbtn" id="btnCollapse" title="收起对话（回到光球）">─</button>
+    </div>
+  </div>
+  <div id="msgs"></div>
+  <div id="chatFoot">
+    <input id="chatInput" type="text" maxlength="2000" placeholder="给小桌发消息…（回车发送）">
+    <button id="btnSend">发送</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+let BASE = "http://127.0.0.1:8100";
+let NATIVE = null, speak = false, awake = false, brainOk = false;
+let lv = 0, lvT = 0, lvSmooth = 0;   // 实时电平（SSE level 事件）+ JS 二次平滑
+
+function initNative(){
+  try{ if (window.pywebview && window.pywebview.api){ NATIVE = window.pywebview.api; return true; } }catch(e){}
+  return false;
+}
+function afterNative(){
+  try{ NATIVE.brain_base().then(b => { if (b){ BASE = b; openBus(); } }); }catch(e){ openBus(); }
+}
+if (initNative()){ afterNative(); }
+else { window.addEventListener("pywebviewready", () => { if (initNative()) afterNative(); }); setTimeout(openBus, 2500); }
+
+/* ---------- SSE：实时电平（波纹可视化）+ 说话状态 ---------- */
+let busOpen = false;
+function openBus(){
+  if (busOpen) return; busOpen = true;
+  try{
+    const es = new EventSource(BASE + "/api/events");
+    es.onmessage = ev => {
+      let m; try{ m = JSON.parse(ev.data); }catch(e){ return; }
+      if (m.type === "level"){
+        lv = Math.max(0, Math.min(1, parseFloat((m.data||{}).v) || 0));
+        lvT = performance.now();
+      } else if (m.type === "tts_start"){
+        speak = true;
+      } else if (m.type === "tts_stop"){
+        speak = false;
+      }
+    };
+    es.onerror = () => { /* 自动重连 */ };
+  }catch(e){}
+}
+
+/* ---------- 状态轮询 ---------- */
+setInterval(async () => {
+  try{
+    const r = await fetch(BASE + "/api/status", {cache: "no-store"});
+    const j = await r.json();
+    brainOk = true;
+    const st = ((j.devices||[])[0]||{}).st || {};
+    awake = st.audio === "awake" || st.audio === "running";
+    refreshChip();
+  }catch(e){ brainOk = false; refreshChip(); }
+}, 3000);
+function refreshChip(){
+  const c = $("#headChip");
+  if (!brainOk){ c.textContent = "连接大脑中…"; c.className = ""; return; }
+  c.textContent = speak ? "正在说话" : (awake ? "在听呢" : "待机中");
+  c.className = (speak || awake) ? "on" : "";
+}
+
+/* ---------- 动画循环：实时电平驱动小光球（断流保护 + JS 二次平滑） ---------- */
+function tick(now){
+  const v = (now - lvT > 600) ? 0 : lv;        // 0.6s 无电平 → 归零
+  lvSmooth += (v - lvSmooth) * 0.45;
+  document.documentElement.style.setProperty("--lv", lvSmooth.toFixed(3));
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+/* ---------- 顶栏拖动 ---------- */
+let drag = null, movePending = null;
+$("#chatHead").addEventListener("mousedown", e => {
+  if (e.target.closest(".hbtn")) return;      // 按钮不触发拖动
+  if (e.button !== 0) return;
+  drag = { sx: e.screenX, sy: e.screenY }; e.preventDefault();
+});
+document.addEventListener("mousemove", e => {
+  if (!drag || !NATIVE) return;
+  const dx = e.screenX - drag.sx, dy = e.screenY - drag.sy;
+  drag.sx = e.screenX; drag.sy = e.screenY;
+  if (!movePending){ movePending = setTimeout(() => { movePending = null; NATIVE.move_by(dx, dy); }, 16); }
+});
+document.addEventListener("mouseup", () => { drag = null; });
+
+$("#btnCollapse").onclick = () => { if (NATIVE) NATIVE.hide_chat(); };
+$("#btnConsole").onclick = () => { if (NATIVE) NATIVE.open_console(); };
+
+/* ---------- 对话 ---------- */
+let chatLastId = 0, chatBusy = false;
+function esc(s){ return (s || "").replace(/</g, "&lt;"); }
+function bubble(m){
+  if (m.role === "tool" || m.role === "tool_result"){
+    const good = m.role === "tool_result" && (m.text || "").startsWith("✅");
+    return `<div class="sysline">🔧 <span class="tool">${esc(m.text).slice(0, 200)}</span></div>`;
+  }
+  const me = m.role === "user";
+  const tag = (me && m.speaker) ? ` <span style="color:var(--acc)">${esc(m.speaker)}</span>` : "";
+  const st  = m.source === "voice" ? " · 语音" : "";
+  return `<div class="msg ${me ? "me" : "ai"}">
+    <div class="who">${me ? "我" + tag : "小桌"}${st}</div>
+    <div class="bub">${esc(m.text)}</div>
+  </div>`;
+}
+async function loadChat(first){
+  if (chatBusy) return;
+  chatBusy = true;
+  try{
+    const r = await fetch(BASE + "/api/chat/log?after=" + chatLastId, {cache: "no-store"});
+    const d = await r.json();
+    const box = $("#msgs");
+    if (d.log.length){
+      if (chatLastId === 0) box.innerHTML = "";
+      d.log.forEach(m => {
+        if (m.id > chatLastId) chatLastId = m.id;
+        box.insertAdjacentHTML("beforeend", bubble(m));
+      });
+      box.scrollTop = box.scrollHeight;
+    } else if (chatLastId === 0 && first){
+      box.innerHTML = '<div class="sysline">和小桌聊两句吧 —— 语音文字同链路、共享记忆</div>';
+    }
+  }catch(e){}
+  chatBusy = false;
+}
+async function sendChat(){
+  const el = $("#chatInput"), text = el.value.trim();
+  if (!text) return;
+  el.value = "";
+  try{
+    await fetch(BASE + "/api/chat/text", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({text})});
+    setTimeout(() => loadChat(), 350);
+  }catch(e){}
+}
+$("#btnSend").onclick = sendChat;
+$("#chatInput").addEventListener("keydown", e => { if (e.key === "Enter") sendChat(); });
+setInterval(() => loadChat(), 1300);
+loadChat(true);
+</script>
+</body>
+</html>

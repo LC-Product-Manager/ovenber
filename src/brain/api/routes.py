@@ -143,6 +143,45 @@ def autostart_toggle(b: dict):
     return {"ok": True, "enabled": enabled, "note": note}
 
 
+# ---------- 桌宠 · 桌面悬浮窗（2026-12-08：后台配置自动启用） ----------
+
+
+class PetBody(BaseModel):
+    enabled: bool
+
+
+@router.get("/api/pet/state")
+def pet_state():
+    """桌宠开关状态（pet 进程每 5 秒轮询；关=只留托盘，开=悬浮窗出现）"""
+    g = db.get_setting("pet") or {}
+    return {"enabled": bool(g.get("enabled"))}
+
+
+@router.put("/api/pet/set")
+def pet_set(b: PetBody):
+    g = db.get_setting("pet") or {}
+    g["enabled"] = bool(b.enabled)
+    db.set_setting("pet", g)
+    db.log_event("pet_config", {"enabled": b.enabled})
+    try:
+        from src.brain.api.sse import broadcast
+
+        broadcast("pet_config", {"enabled": bool(b.enabled)})   # 悬浮窗即时显隐
+    except Exception:
+        pass
+    return {"ok": True, "enabled": g["enabled"]}
+
+
+# ---------- SSE 事件流（桌宠光环动效 / 控制台实时事件） ----------
+
+
+@router.get("/api/events")
+async def events():
+    from src.brain.api.sse import events_endpoint
+
+    return await events_endpoint()
+
+
 # ---------- 模型接入（多 Provider，OpenAI 兼容协议） ----------
 
 class Provider(BaseModel):

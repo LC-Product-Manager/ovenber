@@ -175,16 +175,63 @@ def _tool_tell_story(theme: str = "", audience: str = "", length: str = "短") -
 
 # ============================================================
 # 3) find_person：在镜人物（借现有视觉管线最近一次识别）
+# 2026-12-08 摄像头按需开启：默认关，找人前临时唤起（隐私优先）
 # ============================================================
+
+def _ensure_camera(seconds: float = 45.0) -> bool:
+    """临时开摄像头（问"我是谁/她是谁/找人/看镜头"前必调）。
+    发送铁律：WebSocket 协程绑在 uvicorn 主循环上，工作线程里必须用
+    run_coroutine_threadsafe 投回主循环（asyncio.run 新开循环跨循环 await 必炸，实测踩坑）。
+    诊断：每条失败路径都写 camera_ensure_fail 事件（db events 可查真因）。"""
+    try:
+        from src.brain.api import ws as _ws
+        from src.common import protocol
+
+        dev = _ws.hub.first_online()
+        if not dev:
+            db.log_event("camera_ensure_fail", {"reason": "first_online返回None（心跳超15s或无设备）"})
+            return False
+        loop = _ws._LOOP
+        if not loop or loop.is_closed() or not loop.is_running():
+            db.log_event("camera_ensure_fail", {"reason": "主循环不可用", "has_loop": bool(loop)})
+            return False
+        import asyncio
+
+        fut = asyncio.run_coroutine_threadsafe(
+            _ws.hub.send_to(dev, protocol.make(
+                protocol.VISION_CONTROL, "brain", {"action": "on", "seconds": seconds})),
+            loop,
+        )
+        r = fut.result(timeout=5)
+        if not r:
+            db.log_event("camera_ensure_fail", {"reason": "send_to返回False（设备条目消失或发送失败）"})
+        return bool(r)
+    except Exception as e:
+        db.log_event("camera_ensure_fail", {"reason": f"ex:{type(e).__name__}:{e}"})
+        return False
+
 
 def _tool_find_person(name: str = "") -> dict:
     from src.brain.api.routes import VISION_STATE
 
     p = (VISION_STATE or {}).get("person") or {}
-    if not p or p.get("ts", 0) < 1:
-        secs = 30
-    else:
-        secs = int(_now() - p.get("ts", 0))
+    cam = (VISION_STATE or {}).get("camera") or {}
+    stale = not p or _now() - p.get("ts", 0) > 25
+    if stale or _now() - (cam.get("ts") or 0) > 12:
+        # 摄像头默认关闭：先临时唤起，再读秒级新鲜度的识别流
+        if not _ensure_camera(45):
+            return {"ok": False, "error": "感知端/摄像头不在线（start.ps1 后生效），暂时无法看画面"}
+        import time as _t
+
+        deadline = _t.time() + 8
+        while _t.time() < deadline:
+            p = (VISION_STATE or {}).get("person") or {}
+            if p and _now() - p.get("ts", 0) <= 25:
+                break
+            _t.sleep(1.0)
+        else:
+            return {"ok": True, "result": "摄像头刚打开，画面里暂时没看到人（再问一次就是新鲜画面了）。"}
+    secs = 30 if not p else int(_now() - p.get("ts", 0))
     if not p or secs > 25:
         return {"ok": False, "error": "现在画面里没有人（摄像头视角内无人在场）"}
 
@@ -413,20 +460,46 @@ def _tool_weather(city: str = "泸州") -> dict:
 # ============================================================
 
 def _tool_guard_mode(action: str = "status", mode: str = "") -> dict:
-    """action: status | arm（布防，mode 可 away|night）| disarm（撤防回家）"""
+    """action: status | arm（布防，mode 可 away|night）| disarm（撤防回家）
+    2026-12-08：布防时摄像头保持常开（安防不能有盲区），撤防后回到按需开启。"""
     from src.brain import guard
 
     if action == "arm":
         m = mode if mode in ("away", "night") else "away"
         g = guard.configure(mode=m)
-        return {"ok": True, "result": f"已布防（{g['mode_cn']}），陌生人会语音提醒并记录。祝顺利" if m == "night" else f"已布防（{g['mode_cn']}模式）。家里有人出现会提醒你，回来后记得说「我回来了」撤防"}
+        _sync_vision_guard(True)
+        return {"ok": True, "result": f"已布防（{g['mode_cn']}），摄像头转为常开，陌生人会语音提醒并记录。祝顺利" if m == "night" else f"已布防（{g['mode_cn']}模式），摄像头转为常开。家里有人出现会提醒你，回来后记得说「我回来了」撤防"}
     if action == "disarm":
         g = guard.configure(mode="home")
-        return {"ok": True, "result": "已撤防（在家模式），解除布防。欢迎回家"}
+        _sync_vision_guard(False)
+        return {"ok": True, "result": "已撤防（在家模式），摄像头回到按需开启。欢迎回家"}
     g = guard.state()
     al = guard.events(1)
     recent = f"最近一条告警：{al[0]['msg']}（{al[0]['time']}）" if al else "暂无告警记录"
     return {"ok": True, "result": f"值守状态：{g['mode_cn']}（{g['since_cn']} 起），语音提醒{'开' if g['voice_alert'] else '关'}。{recent}"}
+
+
+def _sync_vision_guard(armed: bool) -> None:
+    """布防状态同步到感知端摄像头（布防=常开，撤防=回按需）；同 _ensure_camera 的主循环投递规矩"""
+    try:
+        from src.brain.api import ws as _ws
+        from src.common import protocol
+
+        dev = _ws.hub.first_online()
+        if not dev:
+            return
+        loop = _ws._LOOP
+        if not loop or loop.is_closed() or not loop.is_running():
+            return
+        import asyncio
+
+        asyncio.run_coroutine_threadsafe(
+            _ws.hub.send_to(dev, protocol.make(
+                protocol.VISION_CONTROL, "brain", {"action": "guard", "armed": bool(armed)})),
+            loop,
+        ).result(timeout=5)
+    except Exception:
+        pass  # 感知端不在线时下次布防再同步
 
 
 # ============================================================
@@ -529,12 +602,24 @@ def _tool_guard_history(hours: float = 24) -> dict:
 
 
 def _tool_check_stranger() -> dict:
-    """实时视线检查：读最近一次识别状态（感知端持续推流，秒级新鲜）。"""
+    """实时视线检查：摄像头默认关——先临时唤起，等 1~2 帧识别流再判定。"""
     from src.brain.api.routes import VISION_STATE
 
     cam = VISION_STATE.get("camera")
+    if (not cam or _now() - (cam.get("ts") or 0) > 12):
+        if not _ensure_camera(45):
+            return {"ok": False, "error": "感知端/摄像头不在线（start.ps1 后生效），暂时无法看画面"}
+        import time as _t
+
+        deadline = _t.time() + 8
+        while _t.time() < deadline:
+            cam = VISION_STATE.get("camera")
+            if cam and _now() - (cam.get("ts") or 0) <= 12 and VISION_STATE.get("person"):
+                break
+            _t.sleep(1.0)
+    cam = VISION_STATE.get("camera")
     if not cam or _now() - (cam.get("ts") or 0) > 12:
-        return {"ok": False, "error": "感知端/摄像头不在线（start.ps1 后生效），暂时无法看画面"}
+        return {"ok": False, "error": "摄像头开了但没回报画面（设备被占/未接），暂时无法看"}
     p = VISION_STATE.get("person")
     if not p or _now() - p.get("ts", 0) > 6:
         return {"ok": True, "result": "刚看过镜头：当前画面里没有人。"}
@@ -998,7 +1083,9 @@ register(
     _tool_tell_story,
 )
 register(
-    "find_person", "查看摄像头画面里现在有谁、在什么位置（找人）",
+    "find_person",
+    "看摄像头画面里现在有谁、在什么位置。摄像头默认关闭，此工具会自动临时打开（约45秒后自动关，不影响你）。"
+    "用户问「我是谁/她是谁/他是谁/现在有谁/看看谁在/帮我找下××」时必用",
     {"name": "要找的称呼，可空=看在场有谁"},
     _tool_find_person,
 )
@@ -1018,7 +1105,9 @@ register(
     _tool_guard_history,
 )
 register(
-    "check_stranger", "立即看当前镜头画面有没有陌生人（实时视线检查）。用户说「看看现在镜头里/现在家里有生人吗/帮我看看周围/当前画面」时必用",
+    "check_stranger",
+    "立即看当前镜头画面有没有陌生人（实时视线检查）。摄像头默认关闭，此工具会自动临时打开（约45秒后自动关）。"
+    "用户说「看看现在镜头里/现在家里有生人吗/帮我看看周围/当前画面」时必用",
     {},
     _tool_check_stranger,
 )

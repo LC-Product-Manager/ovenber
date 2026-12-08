@@ -58,3 +58,40 @@ def synth(text: str) -> tuple[str, bytes]:
     except Exception:
         STATE.update({"state": "异常", "note": "edge-tts 与 SAPI 均不可用"})
         return "none", b""
+
+
+# ---------- 播放包络（2026-12-08 桌宠光环动效数据源） ----------
+
+_ENVELOPE_FPS = 20  # 每秒 20 帧，配合 requestAnimationFrame 足够顺滑
+
+
+def envelope(data: bytes, fps: int = _ENVELOPE_FPS) -> tuple[list[float], float]:
+    """mp3 字节 → (逐帧 RMS 包络 0~1 列表, 时长秒)。
+
+    感知端按原速播放，因此大脑离线预计算的包络时间轴与实际出声天然对齐；
+    解码失败返回 ([], 0.0)，调用方跳过动效即可，不影响对话链路。
+    """
+    try:
+        import miniaudio
+
+        dec = miniaudio.decode(
+            data, nchannels=1, sample_rate=24000,
+            output_format=miniaudio.SampleFormat.SIGNED16,
+        )
+        samples = dec.samples
+        n = len(samples)
+        if not n:
+            return [], 0.0
+        hop = max(1, 24000 // fps)
+        raw: list[float] = []
+        for i in range(0, n, hop):
+            seg = samples[i:i + hop]
+            acc = 0
+            for s in seg:
+                acc += s * s
+            raw.append((acc / len(seg)) ** 0.5 if seg else 0.0)
+        peak = max(raw) or 1.0
+        env = [min(1.0, r / peak) for r in raw]
+        return env, n / 24000.0
+    except Exception:
+        return [], 0.0

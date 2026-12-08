@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Continue'
 Set-Location $PSScriptRoot
 $runDir = 'data\run'
 
-foreach ($name in @('sensor', 'brain')) {
+foreach ($name in @('pet', 'sensor', 'brain')) {   # pet 先停：防守护线程把刚停的服务又拉活
     $f = Join-Path $runDir "$name.pid"
     if (Test-Path $f) {
         $procId = [int]((Get-Content $f -Raw).Trim())
@@ -21,7 +21,7 @@ foreach ($name in @('sensor', 'brain')) {
 
 # —— 特征扫描：本项目全部 python 进程（启动器+真实进程成对清理，防孤儿） ——
 $targets = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
-    Where-Object { $_.CommandLine -match 'src\.brain\.server|src\.sensor\.main' }
+    Where-Object { $_.CommandLine -match 'src\.brain\.server|src\.sensor\.main|src\.pet\.main' }
 $n = 0
 foreach ($t in @($targets)) {
     taskkill.exe /PID $t.ProcessId /T /F 2>&1 | Out-Null
@@ -30,7 +30,7 @@ foreach ($t in @($targets)) {
 Start-Sleep -Seconds 2
 # 二次复查
 $targets2 = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
-    Where-Object { $_.CommandLine -match 'src\.brain\.server|src\.sensor\.main' }
+    Where-Object { $_.CommandLine -match 'src\.brain\.server|src\.sensor\.main|src\.pet\.main' }
 foreach ($t in @($targets2)) {
     taskkill.exe /PID $t.ProcessId /T /F 2>&1 | Out-Null
     $n++

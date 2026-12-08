@@ -128,6 +128,14 @@ async def _recv_loop(ws, app: "SensorApp") -> None:
             elif t == protocol.TTS_STOP:
                 app.audio.stop_playback()
                 print("[感知端] 播报已停止（打断）")
+            elif t == protocol.VISION_CONTROL:
+                act = str(d.get("action") or "status")
+                if act == "guard":
+                    app.vision.set_guard_armed(bool(d.get("armed")))
+                    print(f"[感知端] 值守布防={bool(d.get('armed'))}（摄像头{'常开' if d.get('armed') else '回按需'}）")
+                else:
+                    r = app.vision.control(act, float(d.get("seconds") or 60))
+                    print(f"[感知端] 摄像头指令 {act} → {'开' if r.get('on') else '关'}")
             elif t != protocol.HEARTBEAT:
                 print(f"[感知端] <- 大脑事件: {t} {str(d)[:80]}")
     except asyncio.CancelledError:

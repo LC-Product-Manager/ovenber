@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
 from src.common.paths import WEB_DIR, enforce_model_cache, ensure_dirs
@@ -87,6 +88,14 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         db.log_event("chat_restore_failed", {"e": f"{type(e).__name__}: {e}"[:160]})
 
+    # 桌宠：首跑默认开启悬浮窗（控制台「状态」页开关可随时关）
+    try:
+        if db.get_setting("pet") is None:
+            db.set_setting("pet", {"enabled": True})
+            db.log_event("pet_default_on", {})
+    except Exception as e:
+        db.log_event("pet_default_error", {"e": str(e)[:120]})
+
     yield
     try:
         from src.brain import mcp_client
@@ -98,6 +107,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="xiaozhuo-brain", version="0.1.0", lifespan=lifespan)
+# CORS：桌宠悬浮窗是 file:// 页面（pywebview），需直连本机 API；大脑仅监听 127.0.0.1，无公网暴露
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.include_router(routes.router)
 app.add_api_websocket_route("/ws/device", device_endpoint)
 

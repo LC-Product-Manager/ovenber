@@ -232,6 +232,14 @@ textarea{resize:vertical;min-height:64px}
       </div>
       <div class="note" style="margin-top:6px">开启后登录 Windows 即静默拉起（大脑+感知端待机，说「小弟」唤醒）；关闭仅影响下次开机。</div>
     </div>
+
+    <div class="card"><h3>桌面助手</h3>
+      <div class="kv"><span>状态</span><b><span class="tag gray" id="petTag">读取中…</span></b></div>
+      <div style="display:flex;gap:10px;margin-top:10px;align-items:center">
+        <label style="cursor:pointer"><input type="checkbox" id="petSwitch" onchange="togglePet(this)"> 启用桌面助手（悬浮球）</label>
+      </div>
+      <div class="note" style="margin-top:6px">开启后发光光球悬浮桌面（置顶、可拖动，单击展开对话窗，说话时光环随声音扩散聚拢）；右下角托盘图标常驻并自动守护服务（掉线自动拉活）。摄像头默认关闭，问「我是谁/她是谁/找人」时才会临时打开45秒。悬浮窗会随后台开关即时显隐，pet 进程未启动时改动在下次启动生效。</div>
+    </div>
   </div>
 
   <div class="panel">
@@ -584,6 +592,27 @@ async function toggleAutostart(ev){
     toast(d.enabled ? '开机自启已开启（下次开机生效）' : '开机自启已关闭');
     const tag = $('#autostartTag');
     tag.textContent = d.enabled ? '已开启' : '未开启';
+    tag.className = 'tag ' + (d.enabled ? 'green' : 'gray');
+  }catch(e){ toast(e.message,'err'); ev.checked = !ev.checked; }
+}
+
+/* ---------- 桌面助手（悬浮球）开关 ---------- */
+async function loadPet(){
+  try{
+    const d = await req('/api/pet/state');
+    const tag = $('#petTag'), sw = $('#petSwitch');
+    if (!tag) return;
+    tag.textContent = d.enabled ? '已启用' : '未启用';
+    tag.className = 'tag ' + (d.enabled ? 'green' : 'gray');
+    sw.checked = d.enabled;
+  }catch(e){}
+}
+async function togglePet(ev){
+  try{
+    const d = await req('/api/pet/set', {method:'PUT', body: JSON.stringify({enabled: ev.checked})});
+    toast(d.enabled ? '桌面助手已启用（光球悬浮在桌面）' : '桌面助手已停用（托盘图标仍在守护）');
+    const tag = $('#petTag');
+    tag.textContent = d.enabled ? '已启用' : '未启用';
     tag.className = 'tag ' + (d.enabled ? 'green' : 'gray');
   }catch(e){ toast(e.message,'err'); ev.checked = !ev.checked; }
 }
@@ -1420,8 +1449,9 @@ $('#btnMemSearch').onclick = loadMemories;
 $('#memSearch').addEventListener('keydown', ev=>{ if (ev.key==='Enter') loadMemories(); });
 
 /* ---------- 启动 ---------- */
-  renderPresets(); loadProviders(); loadSecurity(); loadGuards(); loadStatus(); loadIdentities(); loadChat(); loadKeys(); loadCode(); loadMcpSkills(); loadMemories(); loadAutostart();
+  renderPresets(); loadProviders(); loadSecurity(); loadGuards(); loadStatus(); loadIdentities(); loadChat(); loadKeys(); loadCode(); loadMcpSkills(); loadMemories(); loadAutostart(); loadPet();
   setInterval(loadStatus, 3000);
+  setInterval(loadPet, 6000);
   setInterval(loadGuards, 5000);
   setInterval(loadCode, 8000);
   setInterval(loadMcpSkills, 15000);

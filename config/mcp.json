@@ -18,18 +18,6 @@
       ],
       "env": {},
       "_说明": "官方文件系统服务器示例：需装 Node.js 后把 enabled 改 true；路径改成你想开放给它的目录"
-    },
-    "bocha": {
-      "enabled": false,
-      "command": "npx",
-      "args": [
-        "-y",
-        "博查官方MCP包名（以 https://open.bochaai.com 文档为准）"
-      ],
-      "env": {
-        "BOCHA_API_KEY": "在这里填你的博查Key"
-      },
-      "_说明": "联网搜索 MCP：拿到 Key 后填入并置 enabled=true"
     }
   }
 }

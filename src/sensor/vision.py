@@ -4,6 +4,12 @@
 - 只发裁剪人脸小图（jpeg ~10KB），不发整帧原始流
 - 本地不落盘任何图像
 - 识别（SFace 比对）在大脑端做 —— 本文件未来原样搬去树莓派
+
+2026-12-08 摄像头按需开关（用户隐私要求）：
+- 默认关闭摄像头（线程空转待命，隐私灯不亮）
+- 大脑发 VISION_CONTROL{action:"on"} 后临时开启（问"我是谁/她是谁/找人/看护"时触发）
+- 60 秒无新开启指令自动关闭（值守布防 guard armed 时保持常开）
+- 有识别结果产出时会自动续期（连续会话不中断）
 """
 from __future__ import annotations
 
@@ -15,6 +21,8 @@ import cv2
 
 from src.common import protocol
 from src.common.paths import MODELS_DIR, cv2_model_load
+
+_ON_DEMAND_SEC = 60.0   # 临时开启后的自动关闭时限
 
 
 class VisionPipeline:
@@ -29,12 +37,38 @@ class VisionPipeline:
         yunet = MODELS_DIR / "face" / "yunet.onnx"
         if yunet.exists():
             self._det = cv2_model_load(cv2.FaceDetectorYN.create, yunet, "", (320, 320), 0.6)
-        self._status = "init"          # init|running|no_camera|error
-        self._last_seen_ok = 0.0
+        self._status = "init"          # init|running|no_camera|error|standby
+        self._cam_on_until = 0.0       # 摄像头开到什么时候（0=默认关）
+        self._guard_armed = False      # 值守布防中（大脑同步，布防=常开）
+        self._last_event_ok = 0.0      # 最近一次成功上报（产出续期依据）
 
     @property
     def status(self) -> str:
-        return self._status
+        return "running" if self._cam_active() else ("armed" if self._guard_armed else "standby")
+
+    @property
+    def cam_on(self) -> bool:
+        return self._cam_active()
+
+    def _cam_active(self) -> bool:
+        return self._guard_armed or time.time() < self._cam_on_until
+
+    # ---------- 大脑指令入口 ----------
+
+    def control(self, action: str, seconds: float = _ON_DEMAND_SEC) -> dict:
+        """:on 临时开摄像头（默认 60s）；:off 立即关；:status 查询。"""
+        now = time.time()
+        if action == "on":
+            self._cam_on_until = max(self._cam_on_until, now + float(seconds))
+            return {"ok": True, "on": True, "until": self._cam_on_until}
+        if action == "off":
+            self._cam_on_until = 0.0
+            return {"ok": True, "on": False}
+        return {"ok": True, "on": self._cam_active(), "until": self._cam_on_until}
+
+    def set_guard_armed(self, armed: bool) -> None:
+        """值守布防状态同步：armed=常开（安防不能有盲区）。"""
+        self._guard_armed = bool(armed)
 
     # ---------- 生命周期 ----------
 
@@ -61,7 +95,6 @@ class VisionPipeline:
     def _loop(self) -> None:
         idx = self._camera_index()
         cap = None
-        fail = 0
         # 检出人脸后 1.2s 一报（连续在场），无人脸 4s 一报（presence 心跳）；
         # 待机（桌宠静默）时进一步降频：无脸 10s 一报、有脸也1.2s不降（安防不能盲区）
         INTERVAL_FACE = 1.2
@@ -69,6 +102,14 @@ class VisionPipeline:
         INTERVAL_IDLE_SB = 10.0
         nxt = 0.0
         while not self._stop.is_set():
+            # —— 按需开关：默认关，等大脑 VISION_CONTROL（隐私灯不亮）——
+            if not self._cam_active():
+                if cap is not None:
+                    cap.release()   # 及时释放：物理摄像头灯灭
+                    cap = None
+                self._status = "standby"
+                time.sleep(1.0)
+                continue
             if cap is None or not cap.isOpened():
                 cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
                 if not cap.isOpened():
@@ -76,11 +117,9 @@ class VisionPipeline:
                     cap = cv2.VideoCapture(idx)  # 兜底换默认后端
                 if cap.isOpened():
                     self._status = "running"
-                    fail = 0
                 else:
                     self._status = "no_camera"
-                    fail += 1
-                    time.sleep(min(30, 5 * fail))  # 退避重试
+                    time.sleep(3)   # 开着但设备忙/不存在：短退避，不长时间占 CPU
                     continue
             now = time.time()
             if now < nxt:
@@ -125,6 +164,7 @@ class VisionPipeline:
                                 "det": round(float(faces[i][-1]), 3),
                             },
                         )
+                        self._last_event_ok = now
                         nxt = now + INTERVAL_FACE
                         continue
             # 无人脸：presence 心跳（大脑端清空在镜人物）。音频待机（桌宠静默）时降频省 CPU

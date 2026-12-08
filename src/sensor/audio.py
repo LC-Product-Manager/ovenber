@@ -505,15 +505,37 @@ class AudioPipeline:
             self._cur_stream = sd.OutputStream(samplerate=sf.sample_rate, channels=nch, dtype="int16")
             self._cur_stream.start()
             _alog(f"开始播放：{frames.shape[0]/sf.sample_rate:.1f}s {sf.sample_rate}Hz {nch}ch 文本={(seg.get('text') or '')[:30]}")
-            block = 2400  # frames/block
+            block = 800   # 33ms/块：正好喂 30Hz 电平上报（波纹可视化粒度）
             total = frames.shape[0]
+            # —— 实时电平：RMS → 增益+限幅 → attack/release 平滑 → 30Hz 上报 ——
+            # （2026-12-08 桌宠光环"随声音高低扩散聚拢"的数据源，真实播放流而非预演包络）
+            lv = 0.0
+            t_last = time.time()
             i = 0
             while i < total:
                 if self._abort_play:
                     _alog("播放被中断(abort)")
                     break
                 j = min(i + block, total)
-                self._cur_stream.write(frames[i:j])
+                chunk = frames[i:j]
+                self._cur_stream.write(chunk)
+                try:
+                    m = chunk.astype(_np.int32)
+                    if nch > 1:
+                        m = m.mean(axis=1)
+                    rms = float(_np.sqrt((m.astype(_np.float64) ** 2).mean())) if m.size else 0.0
+                except Exception:
+                    rms = 0.0
+                raw = min(1.0, (rms / 32768.0) * 6.0)   # 增益×6 补语音能量，硬限幅封顶 1
+                k = 0.55 if raw > lv else 0.10          # attack≈40ms 快扩散 / release≈250ms 缓聚拢
+                lv += (raw - lv) * k
+                now = time.time()
+                if now - t_last >= 0.033:               # ~30Hz 节流
+                    t_last = now
+                    try:
+                        self.app.send_event(protocol.AUDIO_LEVEL, {"v": round(lv, 3)})
+                    except Exception:
+                        pass
                 i = j
             else:
                 _alog("播放完整结束")

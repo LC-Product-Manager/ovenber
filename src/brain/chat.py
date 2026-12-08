@@ -473,7 +473,9 @@ class ChatTurn:
 
     async def _speak(self, text: str):
         """一句 → TTS → 发感知端（保序：await 完成再进下一句）。
-        无设备在线（纯文字模式）时跳过合成，回复即刻入库。"""
+        无设备在线（纯文字模式）时跳过合成，回复即刻入库。
+        SSE 广播 tts_start 仅作"开始说话"状态信号；光环动效数据源是感知端
+        播放时的实时电平（AUDIO_LEVEL，2026-12-08：真实播放流替代离线包络）。"""
         if self.cancel.is_set() or not text or not self.device_id:
             return
         fmt, data = await asyncio.to_thread(tts_engine.synth, text)
@@ -481,6 +483,12 @@ class ChatTurn:
             return
         if fmt == "mp3" and data:
             self.tts_seq += 1
+            try:
+                from src.brain.api.sse import broadcast
+
+                broadcast("tts_start", {"seq": self.tts_seq, "text": text[:120]})
+            except Exception:
+                pass  # 动效通道异常绝不影响对话主链路
             await self._send(
                 protocol.TTS_PLAY,
                 {"seq": self.tts_seq, "fmt": "mp3", "audio_b64": base64.b64encode(data).decode("ascii"), "text": text},
