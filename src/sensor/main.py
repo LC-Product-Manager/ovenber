@@ -60,7 +60,9 @@ async def _serve_once(selftest: bool) -> int:
     import websockets
 
     try:
-        async with websockets.connect(url, open_timeout=10) as ws:
+        # 2026-12-10 无声歌排查：max_size 默认 1MB，整首音乐 base64 后 5~19MB 必被 1009 拒收，
+        # 连接被关、重连后消息永久丢失且零报错（本地曲库播放从未真正出过声）。调大至 32MB。
+        async with websockets.connect(url, open_timeout=10, max_size=32 * 1024 * 1024) as ws:
             # 首次心跳 + 等回包（连通性验证）
             t0 = time.time()
             await ws.send(json.dumps(protocol.make(protocol.HEARTBEAT, device_id, {"boot": True})))
@@ -140,8 +142,9 @@ async def _recv_loop(ws, app: "SensorApp") -> None:
                 print(f"[感知端] <- 大脑事件: {t} {str(d)[:80]}")
     except asyncio.CancelledError:
         pass
-    except Exception:
-        pass
+    except Exception as e:
+        # 2026-12-10：不再静默吞——recv 链异常必须可见（上次静默坑了一整天：1009 大消息拒收无声无息）
+        print(f"[感知端] !! 下发消息处理链异常：{type(e).__name__}: {e}（连接将自动重连，但当前未播的消息已丢失）")
 
 
 async def run(selftest: bool) -> int:
