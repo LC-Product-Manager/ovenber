@@ -13,45 +13,55 @@
 """
 from __future__ import annotations
 
+import threading
 import time
 
 from src.brain import db
 
 _KEY = "media_state"
+_lock = threading.Lock()   # 2026-12-10：pause/resume/set 读改写加锁，防并发双发 TTS_PAUSE
 
 
 def set_playing(name: str, artist: str = "", source: str = "") -> None:
-    db.set_setting(_KEY, {
-        "playing": True, "name": name, "artist": artist, "source": source,
-        "paused_by": "", "ts": time.time(),
-    })
+    with _lock:
+        db.set_setting(_KEY, {
+            "playing": True, "name": name, "artist": artist, "source": source,
+            "paused_by": "", "ts": time.time(),
+        })
 
 
 def mark_paused(by: str = "用户唤醒") -> dict:
     """barge-in 时调用：把 playing 翻成暂停态。未在播放则原样返回。"""
-    st = get_state()
-    if not st or not st.get("playing"):
-        return st or {}
-    st["playing"] = False
-    st["paused_by"] = by
-    db.set_setting(_KEY, st)
-    return st
+    with _lock:
+        st = get_state()
+        if not st or not st.get("playing"):
+            return st or {}
+        st["playing"] = False
+        st["paused_by"] = by
+        db.set_setting(_KEY, st)
+        return st
 
 
 def mark_resumed() -> None:
     """用户同意续播后，恢复播放态（清暂停标记）。"""
-    st = get_state()
-    if st:
-        st["playing"] = True
-        st["paused_by"] = ""
-        db.set_setting(_KEY, st)
+    with _lock:
+        st = get_state()
+        if st:
+            st["playing"] = True
+            st["paused_by"] = ""
+            db.set_setting(_KEY, st)
 
 
 def pause(reason: str = "主动汇报") -> bool:
-    """T4b：真暂停音乐（感知端进度保留）。返回是否真暂停了（本来就没在播则 False）。"""
-    st = get_state()
-    if not st.get("playing"):
-        return False
+    """T4b：真暂停音乐（感知端进度保留）。返回是否真暂停了（本来就没在播则 False）。
+    状态翻转在锁内完成，并发双调只会有一个拿到 playing=True（防双发 TTS_PAUSE）。"""
+    with _lock:
+        st = get_state()
+        if not st.get("playing"):
+            return False
+        st["playing"] = False
+        st["paused_by"] = reason
+        db.set_setting(_KEY, st)
     try:
         from src.brain.api.ws import hub
         from src.brain.tools.builtin import sync_send
@@ -62,17 +72,18 @@ def pause(reason: str = "主动汇报") -> bool:
             sync_send(dev, protocol.make(protocol.TTS_PAUSE, "brain", {}))
     except Exception:
         pass
-    st["playing"] = False
-    st["paused_by"] = reason
-    db.set_setting(_KEY, st)
     return True
 
 
 def resume() -> bool:
     """T4b：恢复播放——只恢复「主动汇报」暂停的；用户打断的暂停必须经用户同意才续播（协议 5g）。"""
-    st = get_state()
-    if st.get("paused_by") != "主动汇报":
-        return False
+    with _lock:
+        st = get_state()
+        if st.get("paused_by") != "主动汇报":
+            return False
+        st["playing"] = True
+        st["paused_by"] = ""
+        db.set_setting(_KEY, st)
     try:
         from src.brain.api.ws import hub
         from src.brain.tools.builtin import sync_send
@@ -83,9 +94,6 @@ def resume() -> bool:
             sync_send(dev, protocol.make(protocol.TTS_RESUME, "brain", {}))
     except Exception:
         pass
-    st["playing"] = True
-    st["paused_by"] = ""
-    db.set_setting(_KEY, st)
     return True
 
 

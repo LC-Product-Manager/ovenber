@@ -73,6 +73,12 @@ async def lifespan(app: FastAPI):
 
     # 空闲主动汇报哨兵（2026-12-10 T4b：用户空闲时补报未汇报的任务结果，音乐自动让路）
     try:
+        # 2026-12-10 双pause排查产物：重启后媒体状态清零——感知端重启后播放队列已空，
+        # db 残留的 playing/paused 会让 LLM 误以为还在放歌（说错话、错发 resume）
+        from src.brain import media
+
+        media.stop()
+
         from src.brain import idle_report
 
         idle_report.start_watchdog()

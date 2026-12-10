@@ -484,11 +484,15 @@ class AudioPipeline:
 
     def pause_playback(self) -> None:
         """暂停音乐段（T4b 主动汇报让路）：进度保留，恢复后从原处继续。
-        只作用于音乐段——TTS 汇报段照常播，否则汇报自己卡死自己。"""
+        只作用于音乐段——TTS 汇报段照常播，否则汇报自己卡死自己。幂等：已暂停不重复动作。"""
+        if self._pause_play:
+            return
         _alog("暂停音乐（主动汇报让路，进度保留）")
         self._pause_play = True
 
     def resume_playback(self) -> None:
+        if not self._pause_play:
+            return
         _alog("恢复音乐播放")
         self._pause_play = False
 

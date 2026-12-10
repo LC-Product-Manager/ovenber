@@ -27,6 +27,8 @@ from src.brain import db
 
 IDLE_SEC = 30.0          # 空闲判定阈值（最后交互后 N 秒无动静）
 _CHECK_SEC = 5.0         # 哨兵巡检周期
+REPORT_TTL = 1800.0      # 2026-12-10：报告保鲜期 30 分钟——陈旧残留（如测试脚本/旧进程写入）
+                         # 不得在任意时刻突然播报，消费时顺手清掉
 _POOL_KEY = "pending_reports"
 
 _last_activity = time.time()
@@ -48,7 +50,17 @@ def add_report(text: str, kind: str = "task") -> None:
 
 
 def list_reports() -> list:
-    return db.get_setting(_POOL_KEY, []) or []
+    """取待汇报池（顺手过滤超过保鲜期的陈旧条目）。"""
+    pool = db.get_setting(_POOL_KEY, []) or []
+    now = time.time()
+    fresh = [r for r in pool if now - float(r.get("ts") or 0) < REPORT_TTL]
+    if len(fresh) != len(pool):
+        db.set_setting(_POOL_KEY, fresh)
+        try:
+            db.log_event("idle_report_expired", {"dropped": len(pool) - len(fresh)})
+        except Exception:
+            pass
+    return fresh
 
 
 def consume_reports() -> list:
