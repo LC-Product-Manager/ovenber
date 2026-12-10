@@ -15,6 +15,7 @@
 """
 from src.brain.tools import builtin  # noqa: F401  触发注册
 from src.brain.tools import external  # noqa: F401  web_search / fetch_url
+from src.brain.tools import netease_music  # noqa: F401  网易云音乐 weapi 直连（2026-12-10）
 from src.brain.tools import exec_tools  # noqa: F401  run_python / shell_exec / file_search / browser（2026-12-10）
 from src.brain.tools import task_tools  # noqa: F401  任务流工具组
 from src.brain.tools import memory_tools  # noqa: F401  remember / recall / forget

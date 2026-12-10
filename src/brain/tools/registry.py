@@ -74,6 +74,45 @@ def _run_with_timeout(func, kwargs: dict, timeout: float):
 _NO_TIMEOUT: set[str] = set()
 
 
+# ---------- DSML 原生语法兼容（2026-12-10 真机捕获 deepseek 系输出）----------
+# 模型偶发弃用 [[TOOL]] 约定改吐自家 function-calling DSL：
+#   <｜｜DSML｜｜ calls> <｜｜DSML｜｜ invoke name="工具名">
+#   <｜｜DSML｜｜ parameter name="args" string="false">{"…": …}</｜｜DSML｜｜ parameter>
+#   </｜｜DSML｜｜ invoke> </｜｜DSML｜｜ calls>
+# 严格通道吃不到 → 该轮工具全部静默丢失（实测：歌下好了没人播）。此处统一转成内部调用。
+_DSML_BLOCK = re.compile(r"<｜｜DSML｜｜\s*calls>(.*?)</｜｜DSML｜｜\s*calls>", re.S)
+_DSML_INVOKE = re.compile(r"<｜｜DSML｜｜\s*invoke\s+name=\"([^\"]+)\"(.*?)</｜｜DSML｜｜\s*invoke>", re.S)
+_DSML_PARAM = re.compile(r"<｜｜DSML｜｜\s*parameter\s+name=\"([^\"]+)\"[^>]*>(.*?)</｜｜DSML｜｜\s*parameter>", re.S)
+
+
+def _parse_dsml(text: str) -> tuple[str, list[dict]]:
+    """DSML → (清理后正文, 调用列表)。args 体按 JSON 解析；解析失败保持空参交 call_tool 校验。"""
+    calls: list[dict] = []
+
+    def _invoke(m) -> str:
+        tool = m.group(1).strip()
+        args: dict = {}
+        for pm in _DSML_PARAM.finditer(m.group(2)):
+            if pm.group(1) == "args":
+                try:
+                    v = json.loads(pm.group(2).strip())
+                    if isinstance(v, dict):
+                        args = v
+                except Exception:
+                    args = {}
+        if tool:
+            calls.append({"tool": tool, "args": args})
+        return ""
+
+    def _block(m) -> str:
+        _DSML_INVOKE.sub(_invoke, m.group(1))
+        return ""
+
+    cleaned = _DSML_BLOCK.sub(_block, text)
+    cleaned = _DSML_INVOKE.sub(_invoke, cleaned)   # 无外层 calls 包裹的孤立 invoke
+    return cleaned.strip(), calls
+
+
 def call_tool(name: str, args: dict) -> dict:
     n0 = name
     name = ALIAS.get(name.strip(), name.strip())
@@ -155,6 +194,20 @@ def extract_blocks(text: str) -> tuple[list[dict], str]:
                 pass
         idx = len(text) if e < 0 else e + len(CLOSE)
     cleaned = "".join(parts).strip()
+
+    # ---- 通道2：DSML 原生语法兼容（2026-12-10 真机捕获）----
+    # deepseek 系模型偶发弃用 [[TOOL]] 约定，输出自家 function-calling 语法：
+    #   <｜｜DSML｜｜ calls>
+    #   <｜｜DSML｜｜ invoke name="play_music">
+    #   <｜｜DSML｜｜ parameter name="args" string="false">{"query": ...}</｜｜DSML｜｜ parameter>
+    #   </｜｜DSML｜｜ invoke>
+    #   </｜｜DSML｜｜ calls>
+    # 不支持则该轮工具全部丢失（实测：歌下载成功却无人播放）。此处转成统一调用。
+    if not calls and "DSML" in cleaned:
+        cleaned2, dsml_calls = _parse_dsml(cleaned)
+        if dsml_calls:
+            calls, cleaned = dsml_calls, cleaned2
+
     if not calls and '"tool"' in cleaned:
         # 修复通道：从剩余文本里逐个解析 {"tool": ..., "args": {...}} JSON 对象
         # 门槛：必须同时含 tool+args 键（散文里裸谈 {"tool": x} 不误触发；严格通道不受影响）

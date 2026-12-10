@@ -71,15 +71,13 @@ def _tool_play_music(query: str = "", action: str = "play", shuffle: bool = Fals
     songs = _scan_music()
     if not songs:
         return {"ok": False, "error": (
-            "曲库是空的（music/ 里 0 首歌）。不要反复找，直接向用户如实汇报，并给他选项："
-            "① 用户给一个音乐直链（mp3/flac/wav），你调 download_file 帮他下载到 music/ 后再播；"
-            "② 用户自己拷文件进 music/；"
-            "③ 联网找歌需要搜索 Key（管理窗口「模型接入」页配博查），还没配就如实说。"
+            "曲库是空的（music/ 里 0 首歌）。不要反复找，处理方式："
+            "① 直接调 netease_music（action=play，query=歌名）从网易云在线播放（不落曲库，即刻出声）；用户想收藏这首歌才改 action=grab 入库后再播；"
+            "② netease 失败（如全网 VIP）才如实向用户汇报并给选项（用户给直链你调 download_file，或他自己拷文件进 music/）。"
         )}
     if action == "list":
         names = [s["rel"] for s in songs[:30]]
         return {"ok": True, "result": json.dumps({"count": len(songs), "sample": names}, ensure_ascii=False)}
-
     # 选择：query 模糊匹配；空则随机/第一首
     import random
 
@@ -88,10 +86,9 @@ def _tool_play_music(query: str = "", action: str = "play", shuffle: bool = Fals
         hits = [s for s in songs if q and (q in s["name"].lower() or q in s["rel"].lower())]
         if not hits:
             return {"ok": False, "error": (
-                f"没找到匹配「{query}」的歌（曲库共 {len(songs)} 首）。向用户如实汇报并给选项："
-                "① 用户给个该歌的直链，你调 download_file 下载到 music/ 再播；"
-                "② 说「看看曲库」列现有歌名；"
-                "③ 联网搜歌需搜索 Key（还没配要如实说）。不要自己反复换关键词瞎找。"
+                f"没找到匹配「{query}」的歌（曲库共 {len(songs)} 首）。处理方式："
+                "① 先调 netease_music（action=play，query=同样的关键词）免费版在线播（不落曲库）；用户想收藏再 action=grab 入库；"
+                "② netease 失败（VIP/无版权）才如实向用户汇报并给选项（说「看看曲库」列现有歌名，或换个关键词）。不要自己反复换关键词瞎找。"
             )}
         song = random.choice(hits) if shuffle else hits[0]
     else:
