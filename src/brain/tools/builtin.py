@@ -66,6 +66,9 @@ def _tool_play_music(query: str = "", action: str = "play", shuffle: bool = Fals
 
         # 直接发 TTS_STOP（同步走 send 需要协程；借 ws 的注册表写个同步发送器）
         sync_send(dev, protocol.make(protocol.TTS_STOP, "brain", {}))
+        from src.brain import media
+
+        media.stop()   # 用户明确说停 → 媒体状态清空，不再问是否继续放
         return {"ok": True, "result": "已停止播放"}
 
     songs = _scan_music()
@@ -118,6 +121,9 @@ def _tool_play_music(query: str = "", action: str = "play", shuffle: bool = Fals
     )
     sync_send(dev, msg)
     db.log_event("music_play", {"name": song["name"], "size": len(data)})
+    from src.brain import media
+
+    media.set_playing(song["name"], "", song["rel"])   # 对话优先协议：记录在播曲目
     return {"ok": True, "result": f"已开始播放「{song['name']}」（{song['rel']}）"}
 
 

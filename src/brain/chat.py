@@ -26,7 +26,7 @@ _LOG: list[dict] = []
 _LOG_LOCK = threading.Lock()
 _LOG_SEQ = 0
 _MAX_LOG = 200
-_MAX_HISTORY = 12                            # 喂给 LLM 的最近轮数
+_MAX_HISTORY = 20                            # 喂给 LLM 的最近轮数（2026-12-10 P0：用户点名扩到 20，打断后衔接理解需要更长脉络）
 
 SYSTEM_PROMPT = (
     "你是用户的桌面伙伴「小桌」，性格温暖、机灵、说话像朋友。"
@@ -66,6 +66,15 @@ SYSTEM_PROMPT = (
     "改完逻辑用它跑一下验证，别靠目测；shell_exec=跑命令（构建/装依赖/看进程网络，危险命令自动两段式）；"
     "file_search=找本机文件；browser=浏览器实测（打开页面/截图/点击/填表）——改完前端用它打开看一眼，"
     "别只说「应该好了」。\n"
+    "5g.【对话优先协议】（2026-12-10 用户拍板，凌驾其他条款）：\n"
+    "   - 媒体让路：用户一唤醒，音乐/播报已被系统自动停掉（见【当前媒体】状态），你不用调工具去停；\n"
+    "   - 答完先问：回答完用户问题后，若媒体处于暂停态，先问「要不要继续放《X》」，得到肯定才恢复播放"
+    "（重播该曲），绝不擅自续播；用户没接这个话题就不提；\n"
+    "   - 换歌流：用户要换歌时停播已自动完成；给了歌名/风格直接执行（netease_music play），"
+    "只说「换一首」没给方向就问一句「想听什么类型的」等回答；\n"
+    "   - 被打断衔接：若对话日志显示你上一轮回答被用户打断（半截话），结合用户打断时说的内容理解真实意图，"
+    "接着答或转向答，禁止重头复述已说过的内容；\n"
+    "   - 对话永远优先于媒体：任何主动播报（任务完成通知/定时问候）与用户对话冲突时，让对话先完成。\n"
     "6. 多步骤/费时任务（下载、搜索、批量操作、多工具组合）不直接动手，走任务流：\n"
     "   a) 先判断能力→调 task_start 登记（能做给分步方案；有缺口讲解决选项；做不了讲原因和替代路）；\n"
     "   b) 把方案讲给用户等确认，他确认才 task_confirm 后开始执行；\n"
@@ -328,6 +337,13 @@ class ChatTurn:
         mem_txt = memory.snapshot_for(iid)
         if mem_txt:
             mem_txt = "\n" + mem_txt + "\n"
+        # 媒体状态注入（2026-12-10 P0 对话优先协议：答完先问是否继续放的数据底座）
+        try:
+            from src.brain import media
+
+            media_txt = media.prompt_block()
+        except Exception:
+            media_txt = ""
         if iid:
             try:
                 import sqlite3
@@ -382,7 +398,7 @@ class ChatTurn:
         except Exception:
             _agent_txt = ""
         self.messages = (
-            [{"role": "system", "content": SYSTEM_PROMPT + TOOL_PROMPT + _spec_txt + _skill_txt + _agent_txt + (" " + ident if ident else "") + profile_hint + code_report + mem_txt}]
+            [{"role": "system", "content": SYSTEM_PROMPT + TOOL_PROMPT + _spec_txt + _skill_txt + _agent_txt + (" " + ident if ident else "") + profile_hint + code_report + mem_txt + media_txt}]
             + [
                 {
                     "role": ("user" if h["role"] in ("tool", "tool_result") else h["role"]),

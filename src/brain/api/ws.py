@@ -342,12 +342,22 @@ async def device_endpoint(ws: WebSocket):
             elif t == protocol.WAKE_EVENT:
                 # 唤醒词命中：感知端已本地应答「哎，我在」；大脑记录事件，
                 # 用户随后的语音段走 speech_event 正常对话（感知端 VAD 自动收音已开启）。
-                db.log_event("wake_event", {"device_id": device_id, "kw": (msg.get("data") or {}).get("keyword", "")})
+                d = msg.get("data") or {}
+                if d.get("barge"):
+                    # 2026-12-10 P0：播放中被唤醒打断——媒体已由感知端秒停，
+                    # 这里标记暂停态（答完先问是否继续放的数据底座）
+                    from src.brain import media
+
+                    st = media.mark_paused("用户唤醒")
+                    db.log_event("barge_in", {"device_id": device_id, "stopped": st.get("name", "")})
+                    print(f"[大脑] 唤醒打断：媒体已停（{st.get('name') or '无'}），收音中")
+                db.log_event("wake_event", {"device_id": device_id, "kw": d.get("keyword", ""),
+                                            "barge": bool(d.get("barge"))})
                 print("[大脑] 唤醒词命中，感知端已应答，等用户说话")
                 try:
                     from src.brain.api.sse import broadcast
 
-                    broadcast("wake", {"kw": (msg.get("data") or {}).get("keyword", "")})
+                    broadcast("wake", {"kw": d.get("keyword", ""), "barge": bool(d.get("barge"))})
                 except Exception:
                     pass
             elif t == protocol.AUDIO_LEVEL:
@@ -362,6 +372,14 @@ async def device_endpoint(ws: WebSocket):
                 from src.brain import chat as _chat
 
                 _chat.interrupt(device_id)
+                # 2026-12-10 P0：F9/Esc/barge 打断都走这里——媒体若在播一并标记暂停
+                # （barge 已在 WAKE_EVENT 分支标记过，mark_paused 幂等）
+                try:
+                    from src.brain import media
+
+                    media.mark_paused("用户打断")
+                except Exception:
+                    pass
                 await ws.send_text(json.dumps(protocol.make(protocol.TTS_STOP, "brain"), ensure_ascii=False))
                 try:
                     from src.brain.api.sse import broadcast

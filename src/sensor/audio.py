@@ -98,6 +98,7 @@ class AudioPipeline:
         self._kws_thread = None
         self._kws_chunks: list[bytes] = []   # KWS 音频块缓冲
         self._kws_lock = threading.Lock()
+        self._barge_stream = None    # 2026-12-10 P0：awake 播放期间的独立唤醒词流（barge-in）
         self._vad_in = None        # 活跃自动收音流
         self._vad_thread = None
         self._ptt_active = False   # F9 录音中（期间 VAD/KWS 挂起）
@@ -198,6 +199,10 @@ class AudioPipeline:
             # 本地应答一声（不等大脑，立即反馈）
             self._local_ack()
             self.app.send_event(protocol.WAKE_EVENT, {"keyword": "小弟"})
+        elif by == "barge":
+            # 2026-12-10 P0：打断场景不 ack——媒体静默本身就是“我听到了”的反馈，
+            # 再插一句“我在”会盖掉你打断后紧跟着说的话
+            _alog("唤醒词打断播放 → 活跃收音（不 ack，等你说话）")
         else:
             _alog(f"按键/大脑唤醒（{by}）→ 活跃")
         self._vad_start()
@@ -255,7 +260,8 @@ class AudioPipeline:
     # ---------- KWS 待机监听 ----------
 
     def _kws_cb(self, indata, frames, t, status):
-        if self._kws_in is None or self._cur_stream is not None or self._ptt_active:
+        # 2026-12-10 P0 协议：播放期间不再丢帧——媒体让路的前提是“喊小弟能被听见”
+        if self._kws_in is None or self._ptt_active:
             return
         with self._kws_lock:
             self._kws_chunks.append(bytes(indata))
@@ -284,7 +290,12 @@ class AudioPipeline:
                     kw = self._kws.get_result(self._kws_stream)
                     if kw and "小桌" in kw:
                         self._kws.reset_stream(self._kws_stream)
-                        self._enter_awake("kws")
+                        if self._cur_stream is not None or self._play_q:
+                            # 2026-12-10 P0：播放中唤醒 = barge-in，秒停媒体+掐回合，转收音
+                            self.on_barge_in("standby")
+                            self._enter_awake("barge")
+                        else:
+                            self._enter_awake("kws")
                         return   # 本线程退役；再入待机时重建
             except Exception as e:
                 _alog(f"KWS 推理异常: {e}")
@@ -297,7 +308,9 @@ class AudioPipeline:
         return
 
     def _vad_loop(self) -> None:
-        """轮询拉流 VAD：RMS 起音 → 收集 → 静音 0.8s / 超 30s 切段 → speech_event。"""
+        """轮询拉流 VAD：RMS 起音 → 收集 → 静音 0.8s / 超 30s 切段 → speech_event。
+        2026-12-10 P0：播放期间不再整体丢帧——照常 read（防缓冲溢出）喂 barge KWS，
+        仅跳过 VAD 人声阈值判定（音乐能量会让 VAD 乱触发，唤醒词是词级匹配不受影响）。"""
         import numpy as np
 
         rec: list = []
@@ -305,12 +318,16 @@ class AudioPipeline:
         t0 = 0.0
         while not self._stop.is_set() and self._vad_in is not None:
             time.sleep(0.1)
-            if self._cur_stream is not None or self._ptt_active or self._vad_in is None:
+            if self._ptt_active or self._vad_in is None:
                 continue
             try:
-                data, _ = self._vad_in.read(1600)   # 100ms 一块
+                data, _ = self._vad_in.read(1600)   # 100ms 一块（播放期间也要读）
             except Exception:
                 break
+            if self._cur_stream is not None or self._play_q:
+                # 播放期间：VAD 静默（防自听回环），改喂唤醒词检测
+                self._barge_detect(data)
+                continue
             arr = np.frombuffer(data, dtype=np.int16)
             rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2)))
             if rms > VAD_THRES_RMS:
@@ -461,6 +478,55 @@ class AudioPipeline:
                 st.abort()
             except Exception:
                 pass
+
+    # ---------- barge-in：对话优先协议（2026-12-10 P0）----------
+
+    def on_barge_in(self, origin: str) -> None:
+        """播放期间唤醒词命中 → 对话优先：秒停媒体、掐活跃回合、转收音。
+        INTERRUPT 幂等：无活跃回合时大脑侧空转无害；WAKE_EVENT(barge) 让大脑
+        标记媒体暂停态（答完问是否继续放的依据）。"""
+        _alog(f"barge-in（{origin}）：停播+INTERRUPT+转收音")
+        self.stop_playback()
+        self.app.send_event(protocol.INTERRUPT, {"origin": f"barge-{origin}"})
+        self.app.send_event(protocol.WAKE_EVENT, {"keyword": "小弟", "barge": True})
+
+    def _ensure_barge_kws(self):
+        """awake 播放期间的唤醒词检测流（懒加载，与 standby 的 _kws_stream 互斥使用：
+        standby 时 _vad_in=None 本方法不会被调；awake 时 _kws_stream=None，无并发碰 self._kws）"""
+        if self._barge_stream is not None:
+            return self._barge_stream
+        with self._kws_lock:
+            if self._kws is None:
+                self._kws = _load_kws()
+            if self._kws is None:
+                return None
+            if self._barge_stream is None:
+                try:
+                    self._barge_stream = self._kws.create_stream()
+                except Exception as e:
+                    _alog(f"barge KWS stream 创建失败: {e}")
+        return self._barge_stream
+
+    def _barge_detect(self, raw: bytes) -> None:
+        """播放期间喂唤醒词流：命中即 barge（词级匹配不受音乐能量干扰，
+        故无需 AEC——这是“对话优先、媒体让路”协议成立的前提）"""
+        stream = self._ensure_barge_kws()
+        if stream is None:
+            return
+        import numpy as np
+
+        try:
+            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            stream.accept_waveform(SR, arr)
+            while self._kws is not None and self._kws.is_ready(stream):
+                self._kws.decode_stream(stream)
+                kw = self._kws.get_result(stream)
+                if kw and "小桌" in kw:
+                    self._kws.reset_stream(stream)
+                    self.on_barge_in("awake")
+                    return
+        except Exception as e:
+            _alog(f"barge 检测异常: {type(e).__name__}: {e}")
 
     def _play_loop(self) -> None:
         while not self._stop.is_set():

@@ -309,6 +309,9 @@ def nc_play(query: str) -> dict:
     )
     sync_send(dev, msg)
     db.log_event("netease_play", {"id": fs["id"], "name": fs["name"], "mb": round(len(buf) / 1048576, 1)})
+    from src.brain import media
+
+    media.set_playing(fs["name"], fs["artist"], "netease")   # 对话优先协议：记录在播曲目
     return {"ok": True, "result": (
         f"已在线播放「{fs['name']}」（{fs['artist']}，128k mp3，未落曲库）。"
         f"用户想收藏就说下载这首歌→改用 grab 入库。")}
