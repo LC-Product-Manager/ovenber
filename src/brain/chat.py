@@ -71,7 +71,9 @@ SYSTEM_PROMPT = (
     "   - 答完先问：回答完用户问题后，若媒体处于暂停态，先问「要不要继续放《X》」，得到肯定才恢复播放"
     "（重播该曲），绝不擅自续播；用户没接这个话题就不提；\n"
     "   - 换歌流：用户要换歌时停播已自动完成；给了歌名/风格直接执行（netease_music play），"
-    "只说「换一首」没给方向就问一句「想听什么类型的」等回答；\n"
+    "只说「换一首」没给方向就问一句「想听什么类型的」，且同一轮必须调 ask_followup(question=你问的原话, timeout=8)。"
+    "铁律：问了就必须等——调完 ask_followup 本轮只说追问话术立即收尾，绝不同轮抢跑直接播歌"
+    "（系统也会强制拦截）；用户 8 秒没答，系统自动注入指令让你按其偏好推荐一首直接播；\n"
     "   - 被打断衔接：若对话日志显示你上一轮回答被用户打断（半截话），结合用户打断时说的内容理解真实意图，"
     "接着答或转向答，禁止重头复述已说过的内容；\n"
     "   - 对话永远优先于媒体：任何主动播报（任务完成通知/定时问候）与用户对话冲突时，让对话先完成。\n"
@@ -474,7 +476,8 @@ class ChatTurn:
             results = []
             from src.brain import task_manager as _tm2
 
-            for c in calls:
+            wait_followup = False
+            for ci, c in enumerate(calls):
                 tn = (c.get("tool") or "").strip()
                 ar = c.get("args") or {}
                 _log_add(
@@ -496,6 +499,19 @@ class ChatTurn:
                 )
                 results.append({"tool": tn, "ok": ok, "data": {k: v for k, v in r.items() if k not in ("_ok",)}})
                 self.tools_used.append({"tool": tn, "ok": ok})
+                if tn == "ask_followup" and ok:
+                    # 2026-12-10 T4 代码级拦截：追问已挂起 → 本轮到此为止。
+                    # 同轮后续工具调用全部丢弃（真机实锤：LLM 会问完口味不等回答就直接播歌，
+                    # 光靠提示词管不住），等用户答话或超时注入后由新一轮接管。
+                    dropped = [str((c2.get("tool") or "")).strip() for c2 in calls[ci + 1:]]
+                    if dropped:
+                        _log_add("tool_result", f"⏸ 追问挂起，同轮抢跑调用已丢弃: {dropped}", self.source, "")
+                        db.log_event("followup_guard", {"dropped": dropped})
+                    wait_followup = True
+                    break
+
+            if wait_followup:
+                break   # 结束工具循环 → run() 正常收尾（full_reply=追问话术入库）
 
             # 回填 tool 结果（附带任务监控通知：停滞/超预算），让 LLM 总结或继续
             from src.brain.task_manager import pending_notice as _pn
@@ -583,6 +599,14 @@ class ChatTurn:
 
 
 async def run_turn(device_id: str | None, text: str, source: str, speaker: dict | None = None) -> ChatTurn:
+    # 2026-12-10 T4：任何新对话轮开始 → 取消挂起的追问（用户答话了，由本轮接管；
+    # followup_timeout 注入轮自身也走这里，幂等空转无害）
+    try:
+        from src.brain.tools import followup
+
+        followup.cancel("新对话轮")
+    except Exception:
+        pass
     turn = ChatTurn(device_id, text, source, speaker=speaker)
     ACTIVE[device_id or "console"] = turn
     try:
