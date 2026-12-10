@@ -792,8 +792,9 @@ def memories_list(keyword: str = "", limit: int = 100, identity_id: str = ""):
 def memories_add(b: MemoryBody):
     from src.brain import memory as _mem
 
-    r = _mem.remember(b.content, b.category, b.name, b.identity_id or None)
-    return r
+    # identity_id 直接透传：空串=全局（不再 `or None`——None 会跟随 _CTX 残留
+    # 的"上一次对话说话人"，把控制台手动加的全局记忆绑错人，实测踩坑）
+    return _mem.remember(b.content, b.category, b.name, b.identity_id)
 
 
 @router.delete("/api/memories/{mid}")

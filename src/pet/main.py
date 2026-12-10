@@ -202,14 +202,31 @@ class State:
     # 光球动效状态（SSE 线程写，动画线程读）
     level: float = 0.0          # 感知端实时播放电平 0~1（含限幅+平滑，30Hz）
     level_ts: float = 0.0        # 最近一次电平时间戳（断流保护用）
-    speaking: bool = False       # tts_start/tts_stop 状态信号（文字提示用）
+    speaking: bool = False       # tts_start/tts_stop 状态信号
+    speak_ts: float = 0.0        # 最近一次 tts_start 时刻（无显式 stop 的兜底）
+    thinking: bool = False       # 生成中（think_start/think_stop）
     wake_flash: float = 0.0
     awake: bool = False
+
+
+def _current_visual_state() -> str:
+    """四态推断（优先级：说话 > 思考 > 聆听 > 空闲）。
+    speaking 兼容無显式 stop 的链路：电平活跃优先，超 0.8s 无电平且 tts_start 超时则退出。"""
+    now = time.monotonic()
+    level_active = now - State.level_ts < 0.6 and State.level > 0.03
+    if State.speaking or level_active:
+        return "speak"
+    if State.thinking:
+        return "think"
+    if State.awake:
+        return "listen"
+    return "idle"
 
 
 BALL = None      # BallWindow 实例
 CHAT = None      # pywebview 对话窗
 ICON = None      # 托盘
+BALL_SIZE = 0    # 球窗边长（main() 里赋值；吸附用）
 
 
 # ---------------- 对话窗（pywebview） ----------------
@@ -395,8 +412,13 @@ def sse_loop() -> None:
                             State.level_ts = time.monotonic()
                         elif t == "tts_start":
                             State.speaking = True
+                            State.speak_ts = time.monotonic()
                         elif t == "tts_stop":
                             State.speaking = False
+                        elif t == "think_start":
+                            State.thinking = True
+                        elif t == "think_stop":
+                            State.thinking = False
                         elif t == "wake":
                             State.wake_flash = 1.0
                         elif t == "pet_config":
@@ -406,22 +428,47 @@ def sse_loop() -> None:
         time.sleep(3)
 
 
-# ---------------- 动画线程：24fps 渲染光球 ----------------
+# ---------------- 动画线程：状态机帧率驱动 ----------------
 
-def _status_text() -> str:
+def _status_text(vis_state: str) -> str:
     if not State.brain_alive:
         return "连接大脑中… 点击查看"
-    if State.speaking:
+    if vis_state == "speak":
         return "正在说话…"
-    if State.awake:
+    if vis_state == "think":
+        return "思考中…"
+    if vis_state == "listen":
         return "在听你说… · 单击打开对话"
     return "待机中 · 说「小弟」唤醒"
 
 
-def anim_loop() -> None:
-    from src.pet.ball_render import BALL as SIZE, render
+def _snap_to_edge(x: int, y: int) -> None:
+    """松手吸附：弹向左右屏幕边（留 12px 边距），300ms ease-out tween。"""
+    try:
+        user32 = ctypes.windll.user32
+        sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+        target_x = 12 if x + 84 < sw // 2 else sw - BALL_SIZE - 12
+        target_y = min(max(8, y), sh - BALL_SIZE - 8)
 
-    angle = 0.0
+        def _tween():
+            sx, sy = x, y
+            for k in range(1, 7):
+                kk = k / 6
+                e = 1 - (1 - kk) * (1 - kk)              # ease-out
+                if BALL and BALL.dragging:               # 又拖上了就放弃吸附
+                    return
+                BALL.move_to(sx + (target_x - sx) * e, sy + (target_y - sy) * e)
+                time.sleep(0.05)
+
+        threading.Thread(target=_tween, daemon=True).start()
+    except Exception:
+        pass
+
+
+def anim_loop() -> None:
+    from src.pet.ball_render import BallRenderer
+
+    renderer = BallRenderer()
     last_status = ""
     frame = 0
     while True:
@@ -434,27 +481,36 @@ def anim_loop() -> None:
                 level = 0.0
             level = max(0.0, min(1.0, level))
 
+            # 无显式 tts_stop 的兜底：安静超 0.8s 且开嗓超 12s → 退出说话态
+            if State.speaking and time.monotonic() - State.level_ts > 0.8 \
+                    and time.monotonic() - State.speak_ts > 12:
+                State.speaking = False
+
             flash = State.wake_flash
             if flash > 0:
                 State.wake_flash = max(0.0, flash - 1 / 24 / 0.9)
 
-            angle = (angle + (0.14 + level * 1.6)) % 360
-            status = _status_text()
-            if status != last_status or frame % 6 == 0:
-                img = render(level, angle, status, flash)
+            vis_state = _current_visual_state()
+
+            # 拖拽降级：拖动中不重渲染（静态帧，松手后自然恢复）
+            if BALL and not BALL.dragging:
+                status = _status_text(vis_state)
+                hover = bool(BALL.hover)
+                img = renderer.render(vis_state, level, status, flash, hover=hover)
+                if hover:
+                    # 悬停 1.05x：放大居中裁切（球心不动）
+                    big = img.resize((BALL_SIZE + 9, BALL_SIZE + 9))
+                    img = big.crop((4, 4, 4 + BALL_SIZE, 4 + BALL_SIZE))
                 BALL.paint(img)
-                if status != last_status:
-                    last_status = status
-            else:
-                img = render(level, angle, "", flash)
-                BALL.paint(img)
+                last_status = status
             frame += 1
         except Exception as e:
             log(f"渲染异常：{e}")
             time.sleep(1)
-        # 24fps（渲染耗时补偿）
+        # 帧率策略：说话/聆听 30fps，空闲/思考 20fps（渲染耗时补偿）
         cost = time.monotonic() - t0
-        time.sleep(max(0.004, 1 / 24 - cost))
+        fps = 30 if _current_visual_state() in ("speak", "listen") else 20
+        time.sleep(max(0.004, 1 / fps - cost))
 
 
 # ---------------- 后台线程：watchdog + 配置轮询 + 状态轮询 ----------------
@@ -578,18 +634,19 @@ def main() -> None:
     if not single_instance_ok():
         return
 
-    from src.pet.ball_render import BALL as BALL_SIZE
+    from src.pet.ball_render import BALL as BALL_SIZE, BallRenderer
     from src.pet.ball_window import BallWindow
 
     x, y = _load_pos()
     if x is None:
         x, y = _default_pos()
 
-    global BALL, CHAT
+    global BALL, CHAT, BALL_SIZE
     BALL = BallWindow(BALL_SIZE, (x, y), on_click=_on_ball_click,
                       on_menu={"打开对话": lambda: _on_ball_menu("打开对话"),
                                "打开管理控制台": lambda: _on_ball_menu("打开管理控制台"),
-                               "隐藏悬浮球": lambda: _on_ball_menu("隐藏悬浮球")})
+                               "隐藏悬浮球": lambda: _on_ball_menu("隐藏悬浮球")},
+                      on_drag_end=lambda px, py: _snap_to_edge(px, py))
 
     # 对话窗：pywebview 隐藏待命（不透明深色面板；与 transparent 无关）
     import webview
@@ -609,7 +666,7 @@ def main() -> None:
         pass
 
     BALL.start()
-    BALL.paint(__import__("src.pet.ball_render", fromlist=["render"]).render(0, 0, "正在连接大脑…"))
+    BALL.paint(BallRenderer().render("idle", 0.0, "正在连接大脑…"))
     if boot_show:
         BALL.show()
         State.ball_visible = True

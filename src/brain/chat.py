@@ -64,8 +64,10 @@ SYSTEM_PROMPT = (
     "   a) 用户告诉你关于他自己的持久事实/偏好/称呼/安排（如：叫我洋洋、我爱听纯音乐、周五要开会）\n"
     "      → 立即调 remember(content=一句完整事实, category=fact/preference/schedule/name, name=短语键可选)；\n"
     "   b) 不用告诉用户密码这类信息我不记；记忆后不必专门宣布“已记住”，自然继续对话（首次可简短确认一句）；\n"
-    "   c) 用户问“你记得我什么/我叫什么/我喜欢什么” → 优先凭注入的【长期记忆】回答，不够再调 recall；\n"
+    "   c) 用户问“你记得我什么/我叫什么/我喜欢什么” → 一律先看注入的【长期记忆】，不够或要完整清单就调 recall，"
+    "   绝不凭对话历史回答记忆类问题（历史里可能有已被用户删除的旧记忆，以记忆库为准）；\n"
     "   d) 用户明确要求忘记 → 调 forget(keyword 或 recall 列出的编号 mid)；\n"
+    "   d2) 用户刚删除过的内容，不要主动重新记住（remember 会被墓碑拦截）；用户明确要求重新记才记；\n"
     "   e) 对话开始时已注入TA的已有记忆，别当没看见、别重复问已知的事。\n"
     "9.【常驻与语音】你是随时在线的桌面伙伴：待机时用户说「小弟」唤醒（你已应答一声“哎，我在”）；\n"
     "   唤醒后免按键连续对话（说完自动识别），90 秒没动静会自动回待机。语音刚唤醒时的第一句往往带“小弟”\n"
@@ -253,6 +255,13 @@ class ChatTurn:
 
     async def run(self):
         _log_add("user", self.user_text, self.source, self._speaker_label())
+        # 思考态信号：生成期间光球转紫色粒子（首个 tts_start / 轮次结束时会解除）
+        try:
+            from src.brain.api.sse import broadcast
+
+            broadcast("think_start", {"text": self.user_text[:60]})
+        except Exception:
+            pass
         db.log_event("chat_turn", {"source": self.source, "text": self.user_text[:80],
                                    "speaker": self.speaker.get("name")})
         try:
@@ -440,6 +449,13 @@ class ChatTurn:
 
         if self.interrupted:
             await self._send(protocol.TTS_STOP, {})
+        # 思考态结束（无论后面还说不说话；说话态由 tts_start/电平通道接管）
+        try:
+            from src.brain.api.sse import broadcast
+
+            broadcast("think_stop", {})
+        except Exception:
+            pass
         _log_add("assistant", self.full_reply or "（空回复）", self.source)
         db.log_event(
             "chat_done",
@@ -487,6 +503,7 @@ class ChatTurn:
                 from src.brain.api.sse import broadcast
 
                 broadcast("tts_start", {"seq": self.tts_seq, "text": text[:120]})
+                broadcast("think_stop", {})  # 开口即说话态（盖掉思考粒子）
             except Exception:
                 pass  # 动效通道异常绝不影响对话主链路
             await self._send(
@@ -508,6 +525,13 @@ async def run_turn(device_id: str | None, text: str, source: str, speaker: dict 
                                     "text": text[:80]})
     finally:
         ACTIVE.pop(device_id or "console", None)
+        # 兜底：异常/打断路径也必须解除思考态（幂等）
+        try:
+            from src.brain.api.sse import broadcast
+
+            broadcast("think_stop", {})
+        except Exception:
+            pass
     return turn
 
 

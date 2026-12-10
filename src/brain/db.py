@@ -71,6 +71,16 @@ CREATE TABLE IF NOT EXISTS memories(
 );
 CREATE INDEX IF NOT EXISTS idx_memories_ident ON memories(identity_id);
 CREATE INDEX IF NOT EXISTS idx_memories_cat ON memories(category);
+-- 记忆墓碑（2026-12-09）：删除留痕，30 分钟内拦截同内容被 LLM 自动记回（防"删了又长回来"）
+CREATE TABLE IF NOT EXISTS memory_tombstones(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  identity_id TEXT DEFAULT '',
+  name TEXT DEFAULT '',
+  content TEXT DEFAULT '',
+  content_hash TEXT NOT NULL,
+  del_ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tomb_ts ON memory_tombstones(del_ts);
 -- 对话记录持久化（2026-12-07）：重启后前端续接历史（内存 ring 仅保 200 条热数据）
 CREATE TABLE IF NOT EXISTS chat_messages(
   id INTEGER PRIMARY KEY AUTOINCREMENT,

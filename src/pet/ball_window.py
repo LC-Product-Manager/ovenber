@@ -174,16 +174,19 @@ class BallWindow:
     w.position -> (x, y)
     """
 
-    def __init__(self, size: int, pos: tuple[int, int], on_click, on_menu: dict[str, callable]):
+    def __init__(self, size: int, pos: tuple[int, int], on_click, on_menu: dict[str, callable],
+                 on_drag_end=None):
         self.size = size
         self.x, self.y = pos
         self.on_click = on_click
         self.on_menu = on_menu          # {显示文本: 回调}
+        self.on_drag_end = on_drag_end  # 拖拽松手回调(x, y)——吸附逻辑在主进程
         self.hwnd: int = 0
         self._visible = False          # CreateWindowEx 未带 WS_VISIBLE → 初始为隐藏（写 True 会骗过 config_loop 的 show 判断——实测踩坑）
         self._dragging = False
         self._down_pt = (0, 0)
         self._moved = False
+        self._hover_ts = 0.0            # 最近一次鼠标进入窗口时刻（悬停反馈）
         self._reg = None                # 类注册保持引用
         self._proc = None                # WNDPROC 保持引用（防 GC 崩溃）
         self._hcursor_hand = user32.LoadCursorW(None, IDC_HAND)
@@ -257,6 +260,7 @@ class BallWindow:
             user32.SetCapture(hwnd)
             return 0
         if msg == WM_MOUSEMOVE:
+            self._hover_ts = time.time()          # 悬停反馈：刷新活跃时刻
             # 拖拽保险丝：消息自带 MK_LBUTTON 标志（比 GetKeyState 查物理键可靠，
             # 合成点击/鼠标划过均不误杀；BUTTONUP 真丢失时照样触发）
             if self._dragging and not (wparam & 0x0001):
@@ -282,6 +286,12 @@ class BallWindow:
                 if not self._moved:
                     try:
                         self.on_click()
+                    except Exception:
+                        pass
+                else:
+                    # 拖拽结束 → 回调主进程做吸附
+                    try:
+                        self.on_drag_end(self.x, self.y)
                     except Exception:
                         pass
             return 0
@@ -387,9 +397,26 @@ class BallWindow:
         if self.hwnd:
             user32.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, SWP_NOSIZE | 0x0002)  # SWP_NOMOVE
 
+    def move_to(self, x: int, y: int):
+        """跨线程移动（吸附动画用）；SetWindowPos 可跨线程调用（同 re_topmost）"""
+        self.x, self.y = int(x), int(y)
+        if self.hwnd:
+            user32.SetWindowPos(self.hwnd, 0, self.x, self.y, 0, 0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+
     @property
     def visible(self):
         return self._visible
+
+    @property
+    def dragging(self):
+        """拖拽中（动画线程降级为静态帧用）"""
+        return self._dragging
+
+    @property
+    def hover(self):
+        """悬停中：0.35s 内有鼠标活动（免 TrackMouseEvent 的轻量方案）"""
+        return (time.time() - self._hover_ts) < 0.35
 
     @property
     def position(self):
