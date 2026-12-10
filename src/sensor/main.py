@@ -130,6 +130,10 @@ async def _recv_loop(ws, app: "SensorApp") -> None:
             elif t == protocol.TTS_STOP:
                 app.audio.stop_playback()
                 print("[感知端] 播报已停止（打断）")
+            elif t == protocol.TTS_PAUSE:
+                app.audio.pause_playback()      # T4b：音乐让路（进度保留）
+            elif t == protocol.TTS_RESUME:
+                app.audio.resume_playback()
             elif t == protocol.VISION_CONTROL:
                 act = str(d.get("action") or "status")
                 if act == "guard":

@@ -77,6 +77,8 @@ SYSTEM_PROMPT = (
     "   - 被打断衔接：若对话日志显示你上一轮回答被用户打断（半截话），结合用户打断时说的内容理解真实意图，"
     "接着答或转向答，禁止重头复述已说过的内容；\n"
     "   - 对话永远优先于媒体：任何主动播报（任务完成通知/定时问候）与用户对话冲突时，让对话先完成。\n"
+    "   - 主动汇报：用户空闲时系统会注入 [system] 汇报指令——简洁口语化汇报此前任务结果，"
+    "不提问、不开新任务；音乐若被自动暂停，汇报完系统会自动恢复，你不用管音乐。\n"
     "6. 多步骤/费时任务（下载、搜索、批量操作、多工具组合）不直接动手，走任务流：\n"
     "   a) 先判断能力→调 task_start 登记（能做给分步方案；有缺口讲解决选项；做不了讲原因和替代路）；\n"
     "   b) 把方案讲给用户等确认，他确认才 task_confirm 后开始执行；\n"
@@ -535,6 +537,19 @@ class ChatTurn:
 
         if self.interrupted:
             await self._send(protocol.TTS_STOP, {})
+            # 2026-12-10 T4b：被打断且工具已执行但没汇报完 → 结果入待汇报池，
+            # 用户空闲时由 idle_report 哨兵主动补报（音乐自动让路）
+            if self.tools_used:
+                try:
+                    from src.brain import idle_report
+
+                    done = [t["tool"] for t in self.tools_used if t.get("ok")]
+                    idle_report.add_report(
+                        f"用户打断时你已执行 {done}，没来得及汇报完的结果："
+                        f"{(self.full_reply or '（无文字总结，可按需重查）')[:200]}",
+                        kind="interrupted")
+                except Exception:
+                    pass
         # 思考态结束（无论后面还说不说话；说话态由 tts_start/电平通道接管）
         try:
             from src.brain.api.sse import broadcast
@@ -599,6 +614,13 @@ class ChatTurn:
 
 
 async def run_turn(device_id: str | None, text: str, source: str, speaker: dict | None = None) -> ChatTurn:
+    # 2026-12-10 T4b：任何对话轮（含系统注入轮）都重置空闲计时
+    try:
+        from src.brain import idle_report
+
+        idle_report.touch()
+    except Exception:
+        pass
     # 2026-12-10 T4：任何新对话轮开始 → 取消挂起的追问（用户答话了，由本轮接管；
     # followup_timeout 注入轮自身也走这里，幂等空转无害）
     try:

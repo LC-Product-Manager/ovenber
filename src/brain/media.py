@@ -47,6 +47,48 @@ def mark_resumed() -> None:
         db.set_setting(_KEY, st)
 
 
+def pause(reason: str = "主动汇报") -> bool:
+    """T4b：真暂停音乐（感知端进度保留）。返回是否真暂停了（本来就没在播则 False）。"""
+    st = get_state()
+    if not st.get("playing"):
+        return False
+    try:
+        from src.brain.api.ws import hub
+        from src.brain.tools.builtin import sync_send
+        from src.common import protocol
+
+        dev = hub.first_online()
+        if dev:
+            sync_send(dev, protocol.make(protocol.TTS_PAUSE, "brain", {}))
+    except Exception:
+        pass
+    st["playing"] = False
+    st["paused_by"] = reason
+    db.set_setting(_KEY, st)
+    return True
+
+
+def resume() -> bool:
+    """T4b：恢复播放——只恢复「主动汇报」暂停的；用户打断的暂停必须经用户同意才续播（协议 5g）。"""
+    st = get_state()
+    if st.get("paused_by") != "主动汇报":
+        return False
+    try:
+        from src.brain.api.ws import hub
+        from src.brain.tools.builtin import sync_send
+        from src.common import protocol
+
+        dev = hub.first_online()
+        if dev:
+            sync_send(dev, protocol.make(protocol.TTS_RESUME, "brain", {}))
+    except Exception:
+        pass
+    st["playing"] = True
+    st["paused_by"] = ""
+    db.set_setting(_KEY, st)
+    return True
+
+
 def stop() -> None:
     db.set_setting(_KEY, {})
 
@@ -65,6 +107,8 @@ def prompt_block() -> str:
     if st.get("playing"):
         return (f"\n【当前媒体】正在播放「{name}」（{artist or '来源:' + str(st.get('source', ''))}）。"
                 f"用户说「这歌/刚才那首」就是指它；要停就停、要换就走换歌流程。\n")
+    if st.get("paused_by") == "主动汇报":
+        return (f"\n【当前媒体】音乐因主动汇报已自动暂停（进度保留），汇报完系统会自动恢复播放，你不用管。\n")
     if st.get("paused_by"):
         return (f"\n【当前媒体】刚才在播「{name}」（{artist}），因{st.get('paused_by')}已暂停。"
                 f"回答完用户的问题后，先问一句「要不要继续放《{name}》」——用户说好才恢复"

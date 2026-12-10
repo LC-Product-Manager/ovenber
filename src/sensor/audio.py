@@ -89,6 +89,7 @@ class AudioPipeline:
         self._play_cv = threading.Condition()
         self._cur_stream = None
         self._abort_play = False
+        self._pause_play = False   # 2026-12-10 T4b：音乐真暂停（进度保留；仅作用于音乐段）
         # 唤醒状态机
         self._mode = "standby" if self.wake_enabled else "awake"
         self._wake_expire = time.time() + AWAKE_TIMEOUT
@@ -481,6 +482,20 @@ class AudioPipeline:
 
     # ---------- barge-in：对话优先协议（2026-12-10 P0）----------
 
+    def pause_playback(self) -> None:
+        """暂停音乐段（T4b 主动汇报让路）：进度保留，恢复后从原处继续。
+        只作用于音乐段——TTS 汇报段照常播，否则汇报自己卡死自己。"""
+        _alog("暂停音乐（主动汇报让路，进度保留）")
+        self._pause_play = True
+
+    def resume_playback(self) -> None:
+        _alog("恢复音乐播放")
+        self._pause_play = False
+
+    @staticmethod
+    def _is_music_seg(seg: dict) -> bool:
+        return seg.get("seq") == 900 or seg.get("src") in ("music", "netease")
+
     def on_barge_in(self, origin: str) -> None:
         """播放期间唤醒词命中 → 对话优先：秒停媒体、掐活跃回合、转收音。
         INTERRUPT 幂等：无活跃回合时大脑侧空转无害；WAKE_EVENT(barge) 让大脑
@@ -550,6 +565,8 @@ class AudioPipeline:
         import miniaudio
         import sounddevice as sd
 
+        music_seg = self._is_music_seg(seg)   # 暂停只作用于音乐段（T4b）
+
         # WAV ack 走解码同一条路（miniaudio 也认 wav）
         try:
             raw = base64.b64decode(seg.get("audio_b64", ""))
@@ -582,6 +599,9 @@ class AudioPipeline:
                 if self._abort_play:
                     _alog("播放被中断(abort)")
                     break
+                if self._pause_play and music_seg:
+                    time.sleep(0.1)          # 音乐暂停中：不写帧不上报电平，进度原地保留
+                    continue
                 j = min(i + block, total)
                 chunk = frames[i:j]
                 self._cur_stream.write(chunk)
