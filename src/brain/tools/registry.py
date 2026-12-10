@@ -74,6 +74,41 @@ def _run_with_timeout(func, kwargs: dict, timeout: float):
 _NO_TIMEOUT: set[str] = set()
 
 
+# ---------- T5 资源仲裁锁（2026-12-10 第三晚）----------
+# 多智能体并行（T6' team fan-out）后，对话通道与后台 worker 可能同时调工具：
+# 同资源并发会互踩（双路 web_search 连坐风控、双 browser 抢会话、双 code_edit 互覆）。
+# 代码级兜底：同资源串行、跨资源并行——不靠 LLM 自觉。
+# 只锁“会互踩”的；本地 db/记忆类工具不锁（sqlite 自带锁）。
+_RESOURCE_OF: dict[str, str] = {
+    # net：联网查询/下载（串行防风控；你的例子：查歌手资料+查政府工作报告按先后跑）
+    "web_search": "net", "fetch_url": "net", "extract_links": "net",
+    "download_file": "net", "netease_music": "net", "weather": "net",
+    # browser：单会话单例
+    "browser": "browser",
+    # editor：代码写入独占（叠加已有 git 快照还原点）
+    "code_edit": "editor",
+    # fs：文件搬运/清理独占（危险工具，叠加两段式令牌）
+    "organize_desktop": "fs", "clean_disk": "fs",
+    # player：本地播放独占（在线播走 netease_music 已归 net；切换语义另有 seq=900 顶掉兼容）
+    "play_music": "player",
+}
+_res_locks: dict[str, threading.Lock] = {}
+_res_locks_guard = threading.Lock()
+
+
+def _res_lock(name: str):
+    """取工具对应的资源锁（懒创建）；无资源声明返回 None。"""
+    res = _RESOURCE_OF.get(name)
+    if not res:
+        return None
+    with _res_locks_guard:
+        lk = _res_locks.get(res)
+        if lk is None:
+            lk = threading.Lock()
+            _res_locks[res] = lk
+        return lk
+
+
 # ---------- DSML 原生语法兼容（2026-12-10 真机捕获 deepseek 系输出）----------
 # 模型偶发弃用 [[TOOL]] 约定改吐自家 function-calling DSL：
 #   <｜｜DSML｜｜ calls> <｜｜DSML｜｜ invoke name="工具名">
@@ -122,6 +157,10 @@ def call_tool(name: str, args: dict) -> dict:
     tmo = t.get("timeout", 45.0)
     if name in _NO_TIMEOUT:
         tmo = None
+    # T5：同资源工具串行（排队等待计入本调用自己的超时，外层 _run_with_timeout 兑底）
+    _lk = _res_lock(name)
+    if _lk is not None:
+        _lk.acquire()
     try:
         if tmo:
             # 2026-12-09 失败链路①：执行动作必须带超时（挂死工具不再拖死整轮对话/进程）
@@ -148,6 +187,9 @@ def call_tool(name: str, args: dict) -> dict:
         out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
         _audit(name, args, out, False)
         return {**out, "_ok": False}
+    finally:
+        if _lk is not None:
+            _lk.release()
 
 
 def _audit(name: str, args: dict, out: dict, ok: bool) -> None:

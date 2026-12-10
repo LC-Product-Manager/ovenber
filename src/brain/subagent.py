@@ -237,8 +237,11 @@ def _extract_conclusion(text: str) -> str:
 def install_default_agents() -> None:
     register_agent(
         "音乐小队", "找歌、下歌、放歌的全能选手",
-        "你懂音乐风格和曲库管理，找歌优先免费授权站，注意版权红线。",
-        ["play_music", "web_search", "extract_links", "download_file", "task_progress", "task_status"],
+        "你懂音乐风格和曲库管理。找歌第一顺位用 netease_music（网易云直连，免Key）："
+        "在线听用 action=play，用户要收藏用 action=grab；VIP 拿不到就如实说并给免费替代。"
+        "注意版权红线，不碰来路不明的下载站。",
+        ["play_music", "netease_music", "web_search", "extract_links", "download_file",
+         "task_progress", "task_status"],
         "买歌/下载/播放/曲库整理相关",
     )
     register_agent(
