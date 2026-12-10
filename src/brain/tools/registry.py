@@ -17,8 +17,10 @@ _pending: dict[int, dict] = {}            # 代确认操作（前端展示用）
 TOOLS = _registry
 
 
-def register(name: str, desc: str, args: dict, func, dangerous: bool = False) -> None:
-    _registry[name] = {"desc": desc, "args": args, "func": func, "dangerous": dangerous}
+def register(name: str, desc: str, args: dict, func, dangerous: bool = False, timeout: float = 45.0) -> None:
+    """timeout：工具执行硬超时（秒）。默认 45s；重活（下载/搜索）自行声明更长。"""
+    _registry[name] = {"desc": desc, "args": args, "func": func, "dangerous": dangerous,
+                       "timeout": float(timeout)}
 
 
 def tool_specs() -> list[dict]:
@@ -43,14 +45,58 @@ ALIAS = {
 }
 
 
+def _run_with_timeout(func, kwargs: dict, timeout: float):
+    """守护线程跑工具 + 超时返回（线程 daemon=True：挂死不拖累进程退出）。
+    返回 (done, payload)：done=False=超时；payload=结果或异常。"""
+    import threading
+
+    box: dict = {"done": False}
+
+    def _work():
+        try:
+            box["res"] = func(**kwargs)
+        except Exception as e:
+            box["exc"] = e
+        finally:
+            box["done"] = True
+
+    th = threading.Thread(target=_work, daemon=True)
+    th.start()
+    th.join(timeout)
+    if not box.get("done"):
+        return False, None       # 超时（线程已弃，自然消亡）
+    if "exc" in box:
+        raise box["exc"]
+    return True, box.get("res")
+
+
+# 决不超时限制的工具（自身已带限流/重试语义，长任务自管理；目前为空集，预留）
+_NO_TIMEOUT: set[str] = set()
+
+
 def call_tool(name: str, args: dict) -> dict:
     n0 = name
     name = ALIAS.get(name.strip(), name.strip())
     t = _registry.get(name)
     if not t:
         return {"ok": False, "error": f"未知工具 {name}"}
+    tmo = t.get("timeout", 45.0)
+    if name in _NO_TIMEOUT:
+        tmo = None
     try:
-        res = t["func"](**(args or {}))
+        if tmo:
+            # 2026-12-09 失败链路①：执行动作必须带超时（挂死工具不再拖死整轮对话/进程）
+            done, res = _run_with_timeout(t["func"], args or {}, tmo)
+            if not done:
+                out = {"ok": False, "error": (
+                    f"工具 {name} 执行超 {tmo:g} 秒未返回，已放弃（本次不计重试额度）。"
+                    "这个工具刚才挂死了，换策略：换一个等价工具、或把任务拆小、或如实告知用户此路不通。")}
+                _audit(name, args, out, False)
+                db.log_event("tool_timeout", {"tool": name, "timeout": tmo,
+                                              "args": _short(args, 80)})
+                return {**out, "_ok": False}
+        else:
+            res = t["func"](**(args or {}))
         ok = bool(res.get("ok", True)) if isinstance(res, dict) else True
         out = res if isinstance(res, dict) else {"ok": True, "result": str(res)}
         _audit(name, args, out, ok)
@@ -84,7 +130,9 @@ def _short(x, n=160):
 
 def extract_blocks(text: str) -> tuple[list[dict], str]:
     """从 LLM 回复中抽取工具调用块。返回 (calls, cleaned_text)。
-    用 JSONDecoder.raw_decode 平衡解析：ops 嵌套花括号（Python 代码）也能整段吃下。"""
+    用 JSONDecoder.raw_decode 平衡解析：ops 嵌套花括号（Python 代码）也能整段吃下。
+    2026-12-09 模糊修复：模型偶发把 [[TOOL]] 开标记 glitch 成乱码符（实测 ⚞），
+    严格解析落空但正文含 {"tool": JSON → 直接解析执行（false positive 由 call_tool 校验兜底）。"""
     dec = json.JSONDecoder()
     calls: list[dict] = []
     parts: list[str] = []
@@ -107,6 +155,36 @@ def extract_blocks(text: str) -> tuple[list[dict], str]:
                 pass
         idx = len(text) if e < 0 else e + len(CLOSE)
     cleaned = "".join(parts).strip()
+    if not calls and '"tool"' in cleaned:
+        # 修复通道：从剩余文本里逐个解析 {"tool": ..., "args": {...}} JSON 对象
+        # 门槛：必须同时含 tool+args 键（散文里裸谈 {"tool": x} 不误触发；严格通道不受影响）
+        body = cleaned
+        out_text = []
+        pos = 0
+        while True:
+            j = body.find("{", pos)
+            if j < 0:
+                out_text.append(body[pos:])
+                break
+            try:
+                obj, end = dec.raw_decode(body[j:])
+            except Exception:
+                out_text.append(body[pos:j + 1])
+                pos = j + 1
+                continue
+            if (isinstance(obj, dict) and obj.get("tool") and "args" in obj
+                    and isinstance(obj.get("args"), dict)):
+                calls.append({"tool": str(obj["tool"]), "args": obj.get("args") or {}})
+                # 前缀若无字词（纯符号/空白，如 glitch 残留 ⊚）一并丢弃，正常叙述保留
+                lead = body[pos:j]
+                if lead.strip() and not any(ch.isalnum() or "\u4e00" <= ch <= "\u9fff" for ch in lead):
+                    lead = ""
+                out_text.append(lead)
+                pos = end
+            else:
+                out_text.append(body[pos:j + 1])
+                pos = j + 1
+        cleaned = "".join(out_text).strip()
     return calls, cleaned
 
 

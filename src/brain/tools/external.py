@@ -364,10 +364,175 @@ def _tool_fetch_url(url: str, max_chars: int = 1600) -> dict:
 register(
     "web_search", "互联网搜索（免Key可用：自动走搜狗/360网页搜索；配上博查Key则用高质量接口）。找下载资源（歌曲/文件）配合 extract_links 提直链，找音频时搜「资源名 直链或下载 filetype:mp3」效果更好",
     {"query": "搜索词（必填）", "freshness": "noLimit|oneDay|oneWeek|oneMonth|oneYear", "count": "条数默认6"},
-    _tool_web_search,
+    _tool_web_search, timeout=90,   # 多引擎+降级重试链最长 ~70s
 )
 register(
     "fetch_url", "读取网页正文（搜索结果的后续阅读，或用户给的任何链接)",
     {"url": "http(s) 链接", "max_chars": "返回字符上限默认1600"},
     _tool_fetch_url,
+)
+
+
+# ============================================================
+# self_diag：自诊断（排查自身问题的物资基础，2026-12-09）
+# 用户让小桌"自己排查原因"时用：网络→服务→日志→事件→Key 五路体检
+# ============================================================
+
+_RUN_LOGS = ("pet.out.log", "sensor-audio.log", "sensor-auto.log", "brain-auto.log")
+
+
+def _diag_net() -> list[str]:
+    """网络连通体检：能拿到 HTTP 响应即可达（状态码语义不影响连通判定）"""
+    import requests as rq
+
+    out = []
+    for name, url in (("百度", "https://www.baidu.com"), ("腾讯", "https://www.qq.com"),
+                      ("博查接口", "https://api.bochaai.com")):
+        t0 = time.time()
+        try:
+            r = rq.head(url, timeout=6, allow_redirects=True)
+            ms = int((time.time() - t0) * 1000)
+            out.append(f"· {name}: 可达（HTTP {r.status_code}，{ms}ms）")
+        except Exception as e:
+            ms = int((time.time() - t0) * 1000)
+            out.append(f"· {name}: 不可达（{type(e).__name__}，{ms}ms）← 断网/DNS/防火墙重点怀疑对象")
+    return out
+
+
+def _diag_services() -> list[str]:
+    """服务/设备体检：感知端、三进程存活、外设状态"""
+    import os
+
+    from src.brain.api.ws import hub
+    from src.common.paths import RUN_DIR
+
+    out = []
+    for d in (hub.summary() or []):
+        st = d.get("st") or {}
+        if d.get("online"):
+            out.append(f"· 感知端({d['device_id']})：在线（audio={st.get('audio')}，vision={st.get('vision')}）")
+        else:
+            out.append(f"· 感知端({d.get('device_id')})：已掉线（最后心跳 {d.get('last_seen')}）")
+    if not out:
+        out.append("· 感知端：从本进程启动以来从未连接过（语音播报/摄像头不可用）")
+    # 三进程存活（pid 文件 + 系统 pid 检测）
+    try:
+        import psutil
+
+        for nm in ("brain", "sensor", "pet"):
+            try:
+                with open(os.path.join(RUN_DIR, nm + ".pid"), encoding="utf-8") as f:
+                    pid = int(f.read().strip())
+                alive = psutil.pid_exists(pid)
+                out.append(f"· {nm} 进程 pid={pid}：{'存活' if alive else '已死（pid 失效）'}")
+            except Exception:
+                out.append(f"· {nm} 进程：无 pid 文件")
+    except Exception:
+        pass
+    return out
+
+
+def _diag_logs(lines: int = 20, which: str = "") -> list[str]:
+    """运行日志尾部（报错在此）"""
+    import os
+
+    from src.common.paths import RUN_DIR
+
+    out = []
+    for f in _RUN_LOGS:
+        if which and which not in f:
+            continue
+        p = os.path.join(RUN_DIR, f)
+        try:
+            raw = open(p, "rb").read()          # 日志编码自适应：utf-8 优先，GBK 日志回退 gb18030
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = raw.decode("gb18030", "replace")
+            tail = [l for l in text.splitlines() if l.strip()][-lines:]
+            if tail:
+                out.append(f"— {f} 尾部 —\n" + "\n".join(tail))
+        except Exception:
+            pass
+    if not out:
+        out.append("（没有可读日志）")
+    return out
+
+
+def _diag_events(kind: str = "", limit: int = 20) -> list[str]:
+    """事件库（最近发生了什么的铁证）"""
+    import datetime
+
+    out = []
+    try:
+        c = db._conn()
+        q = "SELECT ts, kind, substr(data,1,110) FROM events"
+        args = []
+        if kind:
+            q += " WHERE kind LIKE ?"
+            args = [f"%{kind}%"]
+        q += " ORDER BY id DESC LIMIT ?"
+        args.append(int(limit))
+        rows = c.execute(q, args).fetchall()
+        c.close()
+        for ts, k, d in rows:
+            t = datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+            out.append(f"[{t}] {k}: {d}")
+        if not rows:
+            out.append("（无匹配事件）")
+    except Exception as e:
+        out.append(f"读事件失败: {e}")
+    return out
+
+
+def _diag_keys() -> list[str]:
+    """Key 配置体检（只报有无，不泄明文）"""
+    ck = db.get_setting("capability_keys", {}) or {}
+    if not ck:
+        return ["· 未配置任何 Key（博查/SerpApi 搜索都是免Key降级模式）"]
+    out = []
+    for k in ("bocha", "serpapi"):
+        if ck.get(k):
+            # 真实性检测交给上一回调用记录，这里只报配置存在
+            out.append(f"· {k}: 已配置（约{len(str(ck[k]))//3}字符密文）")
+        else:
+            out.append(f"· {k}: 未配置")
+    for k in ck:
+        if k not in ("bocha", "serpapi"):
+            out.append(f"· {k}: 已配置")
+    return out
+
+
+def _tool_self_diag(scope: str = "all", kind: str = "", lines: int = 15) -> dict:
+    """自身体检：scope=net网络/services服务/logs日志/events事件/keys密钥/all全部"""
+    scope = (scope or "all").strip().lower()
+    parts = {
+        "net": ("网络连通", _diag_net()),
+        "services": ("服务与设备", _diag_services()),
+        "keys": ("Key配置", _diag_keys()),
+    }
+    sections = []
+    for sc, (title, rows) in parts.items():
+        if scope in ("all", sc):
+            sections.append(f"【{title}】\n" + "\n".join(rows))
+    if scope in ("all", "logs"):
+        sections.append("【运行日志·尾部" + (f"（筛选{kind}）" if kind else "") + "】\n"
+                        + "\n".join(_diag_logs(lines, kind)))
+    if scope in ("all", "events"):
+        sections.append("【事件记录" + (f"（筛选{kind}）" if kind else "") + "】\n"
+                        + "\n".join(_diag_events(kind, 20)))
+    if not sections:
+        return {"ok": False, "error": "scope 取值：net/services/logs/events/keys/all"}
+    return {
+        "ok": True,
+        "result": "自诊断报告：\n" + ("\n\n".join(sections))[:5200]
+                  + "\n（诊断完毕：基于以上事实定位原因，能自行修的简单修改直接修，复杂的走任务流给方案）",
+    }
+
+
+register(
+    "self_diag", "自身系统体检（用户让『自己排查原因/为什么失败/检查一下自己』时必用）。硬件软件全覆盖：网络连通(net)、服务与设备在线(services)、运行日志报错(logs)、事件历史(events)、Key配置(keys)、all=全部。基于报告事实定位原因，别凭空猜",
+    {"scope": "net|services|logs|events|keys|all（默认all）", "kind": "筛选日志/事件关键词（可空）",
+     "lines": "日志尾部行数默认15"},
+    _tool_self_diag,
 )

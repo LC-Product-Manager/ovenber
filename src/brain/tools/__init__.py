@@ -15,6 +15,10 @@
 """
 from src.brain.tools import builtin  # noqa: F401  触发注册
 from src.brain.tools import external  # noqa: F401  web_search / fetch_url
+from src.brain.tools import exec_tools  # noqa: F401  run_python / shell_exec / file_search / browser（2026-12-10）
+from src.brain.tools import task_tools  # noqa: F401  任务流工具组
+from src.brain.tools import memory_tools  # noqa: F401  remember / recall / forget
+from src.brain.tools import agent_tools  # noqa: F401  dispatch_agent
 from src.brain.tools.registry import (  # noqa: F401
     TOOLS,
     call_tool,

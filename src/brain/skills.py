@@ -304,7 +304,15 @@ def register_tools() -> None:
         body = get_body(name)
         if body is None:
             return {"ok": False, "error": f"没有「{name}」这个技能（说 load_skill 不带参数可看清单）"}
-        return {"ok": True, "result": f"【技能：{name}】完整指令如下，严格按此执行：\n{body}"[:6000]}
+        return {"ok": True, "result": (
+            f"【技能：{name}】完整指令如下，严格按此执行：\n{body}\n\n"
+            "【执行铁律·本回合生效】技能已装载但尚未执行——现在禁止回复用户、禁止下结论：\n"
+            "① 本回合你必须立即调用技能流程里第 1 步的工具（哪怕你以为结果明显，比如曲库可能是空的），"
+            "把技能规定的每一步走完、拿到实际工具结果之后，才允许组织最终回复；\n"
+            "② 禁止凭先验猜测拒绝任务（比如凭歌名猜测版权/付费，没实际搜索就拒绝）；"
+            "要不要拒绝，只能基于你实际调工具查到的内容判定；\n"
+            "③ 禁止说「我先看看/正在去找」然后不调工具就结束本回合——用户会以为你在干活，实际什么都没发生。"
+        )[:7000]}
 
     from src.brain.tools.registry import register
 

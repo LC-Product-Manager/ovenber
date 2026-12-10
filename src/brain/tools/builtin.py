@@ -1064,7 +1064,7 @@ def _tool_download_file(url: str = "", dest_dir: str = "", filename: str = "") -
 register(
     "download_file", "下载网络文件到本机（用户明确要求时用，比如给直链下载音乐到曲库 music/、下载图片文档）。常规格式白名单内、≤200MB、重名不覆盖；exe 可执行文件不代下",
     {"url": "完整直链 http(s)", "dest_dir": "保存目录（音乐传 music/，默认 ~/Downloads/xiaozhuo/）", "filename": "文件名，可空=取链接尾段"},
-    _tool_download_file, dangerous=False,
+    _tool_download_file, dangerous=False, timeout=600,   # 大文件慢网
 )
 
 
@@ -1120,7 +1120,7 @@ register(
      "path": "read 阶段要读的白名单文件路径",
      "offset": "read 分页起始行号（1 起，可选）；需读中段时用",
      "limit": "read 分页行数（可选，默认 150，最大 400）"},
-    _tool_code_edit, dangerous=True,
+    _tool_code_edit, dangerous=True, timeout=120,   # execute 写盘+健康检查
 )
 register(
     "code_dir", "查看小桌自身代码库的目录结构（只读导航）。不知道目标文件在哪、或想了解代码库组成时先用它；path 空列四大入口，也可写如 src/brain、src/brain/tools、src/sensor 列对应子树。文件路径一律相对项目根目录（如 src/brain/chat.py）。",
@@ -1130,7 +1130,7 @@ register(
 register(
     "organize_desktop", "整理桌面/下载目录的文件（按类型归类到「整理」文件夹）。危险操作：必须先 phase=preview 获得token，用户确认后才能 phase=execute",
     {"phase": "preview|execute", "scope": "desktop|downloads|both", "token": "preview 返回的确认令牌，execute 必填"},
-    _tool_organize, dangerous=True,
+    _tool_organize, dangerous=True, timeout=180,
 )
 register(
     "undo_organize", "撤销最近一次文件整理（还原到原位置）",
@@ -1140,5 +1140,5 @@ register(
 register(
     "clean_disk", "清理磁盘垃圾（仅限安全授权启用的项目）。危险操作：必须先 preview 获得token，用户确认后才能 execute；删除进回收站",
     {"phase": "preview|execute", "target": "temp|browser_cache|thumbnails", "token": "preview 返回的确认令牌，execute 必填"},
-    _tool_clean, dangerous=True,
+    _tool_clean, dangerous=True, timeout=180,
 )

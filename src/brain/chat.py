@@ -34,12 +34,38 @@ SYSTEM_PROMPT = (
     "不使用任何 markdown 格式、列表或表情符号。称呼用户的名字（如果已知）。"
     "遇到不确定的事如实说不确定，不编造。\n\n"
     "【任务闭环铁律】干任何活都走闭环，绝不沉默傻干：\n"
+    "0.【查证优先】说「我先看看/正在去找/我去查查」之后，本回合内必须真的调相应工具拿到实际结果，"
+    "绝不许答应之后一个工具不调就结束回合（用户会当你正在干活，实际什么都没发生）。"
+    "拒绝或给出否定结论（如「曲库没有」「网上下不了」）前，必须先实际调用工具查证，"
+    "绝不凭先验猜测（歌名/常识/名气）直接拒绝或下结论。\n"
     "1. 开工前先想一步：需要的资源齐不齐（曲库有没有歌、搜索 Key 配没配、设备在不在线）。\n"
     "2. 缺资源或失败时，立刻把真实情况告诉用户，并主动给出可行的补救选项让他选"
     "（比如：你给我个链接我来下载 / 我去网上搜但需要先配 Key / 你自己放文件进来），不要自作主张去干没授权的事。\n"
     "3. 同一个失败动作最多试一次就停，再试必须换思路并先说明；绝不原地反复调用同一个工具。\n"
     "4. 联网下载、安装、花钱这类新动作，先征得用户同意再执行，做完主动汇报结果。\n"
     "5. 工具返回 error 时，把里面的话转述给用户（error 文本常自带下一步建议），不要吞掉。\n"
+    "5b.【自我排查】用户让你「排查原因/检查一下自己/为什么失败/哪里出问题了」→ 第一步必调 "
+    "self_diag(scope=all) 拿体检报告（网络连通/服务进程/运行日志/事件历史/Key配置 全覆盖），"
+    "基于报告的事实定位原因，不凭空猜。定位后：简单问题（配置缺失/文件缺失/路径错）直接修或给出确切操作步骤；"
+    "复杂问题（涉及代码改动/多环节）走任务流分步排查给方案。\n"
+    "5c.【失败链路】任何执行动作失败时，严格走四步闭环，绝不裸重试也绝不沉默放弃：\n"
+    "   ①执行动作：调工具（系统已带硬超时，超时会返回 tool_timeout 记录）；\n"
+    "   ②自动验证：动作后必须查证结果（文件真落盘了吗/服务真起了吗/页面真打开了吗），"
+    "拿证据说话，不凭返回值想当然；\n"
+    "   ③记录原始错误：把 stderr/日志/错误原文留在汇报里（self_diag 可查日志与事件），"
+    "不断章取义；\n"
+    "   ④重试或换策略：同一失败动作最多再试 2 次，且每次必须先说明「上次为什么失败、这次换什么打法」；"
+    "额度用尽就地停止，向用户上报：贴出关键日志原文 + 给出至少两个备选方案（含各自的代价）。"
+    "系统另有防死循环兜底（同参数第 3 次拦截、单任务 25 次封顶），别去撞。\n"
+    "5d.【先列清单再动手】任何超过一步的活（哪怕只有三小步）：先把步骤清单列出来（走 task_start 或当面讲清），"
+    "再按清单逐步执行，每步完成可勾；清单变动要说清楚改了哪项为什么改。\n"
+    "5e.【修改前留还原点】任何改文件/改配置/改代码的动作，写之前先确认还原点已存在："
+    "代码改动走 code_edit（自动 git 快照+逐文件备份）；其他文件类改动对用户声明「改哪些文件、怎么还原」；"
+    "没有还原点的危险改动一律先补快照（git_ops snapshot）再动手，绝不裸改。\n"
+    "5f.【执行与验证家伙什】run_python=跑代码片段拿真实输出（算数/验证逻辑/小处理）："
+    "改完逻辑用它跑一下验证，别靠目测；shell_exec=跑命令（构建/装依赖/看进程网络，危险命令自动两段式）；"
+    "file_search=找本机文件；browser=浏览器实测（打开页面/截图/点击/填表）——改完前端用它打开看一眼，"
+    "别只说「应该好了」。\n"
     "6. 多步骤/费时任务（下载、搜索、批量操作、多工具组合）不直接动手，走任务流：\n"
     "   a) 先判断能力→调 task_start 登记（能做给分步方案；有缺口讲解决选项；做不了讲原因和替代路）；\n"
     "   b) 把方案讲给用户等确认，他确认才 task_confirm 后开始执行；\n"
@@ -373,8 +399,13 @@ class ChatTurn:
 
         max_rounds = 15 if _tm.is_executing() else 3
         round_n = 0
+        cont_n = 0     # 执行中任务的“空回复续跑”计数（防 LLM 沉默把任务挂死）
         while round_n < max_rounds:
             round_n += 1
+            # 2026-12-09：任务在本轮对话中途经 task_confirm 转入执行态 → 动态放宽轮预算
+            # （开场时只有 3 轮的普通对话，确认后要跑完整个排查方案根本不够用）
+            if _tm.is_executing() and max_rounds < 15:
+                max_rounds = 15
             q: "queue.Queue[tuple]" = queue.Queue()
             th = threading.Thread(target=self._llm_worker, args=(q,), daemon=True)
             th.start()
@@ -408,7 +439,20 @@ class ChatTurn:
             calls, cleaned = extract_blocks(self.full_reply)
             self.full_reply = cleaned
             if not calls:
-                break   # 纯聊天轮，结束
+                # 2026-12-09 断流修复：任务执行中遇到无工具回复（LLM 沉默/总结性收尾）不再直接退出
+                # （曾致任务永远挂在执行中，用户看到的就是“答应后卡住”）；注入续跑指令，最多 3 次
+                if _tm.is_executing() and cont_n < 3 and not self.interrupted:
+                    cont_n += 1
+                    self.messages = self.messages + [
+                        {"role": "assistant", "content": self.full_reply or "（继续执行）"},
+                        {"role": "user", "content": "[system] 任务仍在执行中，不要停下来闲聊或总结："
+                                  "继续按方案调用工具完成剩余步骤，每完成一步调 task_progress；"
+                                  "全部做完调 task_finish(ok=true, summary=...) 收尾汇报；"
+                                  "确实做不下去就 task_finish(ok=false, summary=原因与建议)，如实交代。"},
+                    ]
+                    self.full_reply = ""
+                    continue
+                break   # 纯聊天轮（或续跑额度用尽），结束
 
             # 执行并记录工具气泡
             results = []
@@ -425,7 +469,9 @@ class ChatTurn:
                 if block:
                     r = {"ok": False, "error": block}
                 else:
-                    r = call_tool(tn, ar)
+                    # 2026-12-10：工具挪出事件循环线程执行——Playwright sync API
+                    # 在 asyncio loop 线程里会 greenlet 死锁；顺带不阻塞 SSE 心跳
+                    r = await asyncio.to_thread(call_tool, tn, ar)
                 ok = bool(r.get("_ok", r.get("ok")))
                 _log_add(
                     "tool_result",
@@ -439,13 +485,21 @@ class ChatTurn:
             from src.brain.task_manager import pending_notice as _pn
 
             _notice_txt = _pn() or ""
+            # 2026-12-09：任务执行中不诱导“总结给用户”（会中途停下导致任务挂死），改推“继续下一步”
+            _wrap = (
+                "任务执行中：继续下一步，不要中途停下总结——每完成一步调 task_progress，"
+                "全部完成后调 task_finish 并用三句内总结。"
+                if _tm.is_executing()
+                else "请用不超过三句自然语总结给用户；若预览含 token，向用户复述结果并请求确认，绝不要自行执行。"
+            )
             self.messages = self.messages + [
                 {"role": "assistant", "content": self.full_reply or "（已调用工具）"},
                 {"role": "user", "content": "[tool_result] " + json.dumps(results, ensure_ascii=False)[:6000]
                           + (f"\n{_notice_txt}" if _notice_txt else "")
-                          + "\n请用不超过三句自然语总结给用户；若预览含 token，向用户复述结果并请求确认，绝不要自行执行。"},
+                          + "\n" + _wrap},
             ]
             self.full_reply = ""
+            cont_n = 0     # 本轮有真实工具调用 → 续跑计数复位
 
         if self.interrupted:
             await self._send(protocol.TTS_STOP, {})
