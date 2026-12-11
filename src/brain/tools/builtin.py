@@ -1080,6 +1080,36 @@ register(
     {"query": "歌名或关键词，可为空", "action": "play|list|stop，默认play", "shuffle": "随机，true/false"},
     _tool_play_music,
 )
+
+
+def _tool_set_tts_speed(speed: float = 0, delta: float = 0) -> dict:
+    """调节小桌说话语速（2026-12-11）。speed 绝对值 / delta 相对增减，二选一。"""
+    from src.brain.engines import tts_engine
+
+    cur = tts_engine.get_speed()
+    try:
+        if delta:
+            new = tts_engine.set_speed(cur + float(delta))
+        elif speed:
+            new = tts_engine.set_speed(float(speed))
+        else:
+            return {"ok": True, "result": (
+                f"当前语速 {cur}（1.0 常速，0.5~2.0）。调快传 delta=0.1~0.2 或 speed=目标值；"
+                f"「恢复正常」传 speed=1.0。")}
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "speed/delta 需要是数字"}
+    db.log_event("tts_speed_set", {"from": cur, "to": new})
+    return {"ok": True, "result": f"语速已从 {cur} 调到 {new}，下一句话立即生效。用新语速向用户说一句话确认效果。"}
+
+
+register(
+    "set_tts_speed",
+    "调节小桌说话的语速（2026-12-11）：用户说「说快一点/慢一点/语速恢复正常/你说话太慢了」时用。"
+    "speed=目标语速（0.5~2.0，1.0 常速，1.2 稍快，0.8 稍慢）；或 delta=相对增减（如 0.1、-0.1）。"
+    "调完下一句立即生效，务必说句话让用户听听新语速合不合适。",
+    {"speed": "目标语速 0.5~2.0，可空", "delta": "相对增减如 0.1/-0.1，可空；与 speed 二选一"},
+    _tool_set_tts_speed, timeout=10,
+)
 register(
     "tell_story", "让小桌自己写故事讲给用户（长篇幅许可获取）",
     {"theme": "主题", "audience": "受众，如：3岁孩子", "length": "短|中|长"},

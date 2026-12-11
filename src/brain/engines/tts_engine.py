@@ -121,6 +121,25 @@ def _local_enabled() -> bool:
         return True
 
 
+def get_speed() -> float:
+    """全局语速（db setting tts_speed，默认 1.0，范围 0.5~2.0）。"""
+    try:
+        from src.brain import db
+
+        return max(0.5, min(float(db.get_setting("tts_speed", 1.0)), 2.0))
+    except Exception:
+        return 1.0
+
+
+def set_speed(v: float) -> float:
+    """设置全局语速，返回夹到合法范围后的实际值。"""
+    from src.brain import db
+
+    v = max(0.5, min(float(v), 2.0))
+    db.set_setting("tts_speed", round(v, 2))
+    return round(v, 2)
+
+
 def _synth_local(text: str):
     """本地合成 → ("wav", bytes)；不可用返回 None。"""
     if not _local_enabled():
@@ -134,7 +153,7 @@ def _synth_local(text: str):
 
         import numpy as np
 
-        audio = tts.generate(text, sid=0, speed=1.0)
+        audio = tts.generate(text, sid=0, speed=get_speed())
         if not audio.samples:
             return None
         pcm = (np.clip(np.asarray(audio.samples), -1.0, 1.0) * 32767).astype(np.int16)
@@ -163,7 +182,9 @@ def _ensure_loop() -> asyncio.AbstractEventLoop:
 async def _synth_edge(text: str) -> bytes:
     import edge_tts
 
-    com = edge_tts.Communicate(text, VOICE)
+    # 语速跟随全局设置（edge-tts 用百分比 rate，如 +20%）
+    rate = f"{int(round((get_speed() - 1.0) * 100)):+d}%"
+    com = edge_tts.Communicate(text, VOICE, rate=rate)
     buf = b""
     async for chunk in com.stream():
         if chunk["type"] == "audio":
