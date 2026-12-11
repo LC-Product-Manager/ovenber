@@ -1,7 +1,7 @@
 # 小桌 Agent · 部署与实现说明（2026-12-10 迭代）
 
 > **本文档面向负责部署/复现的智能体或工程师。**
-> 覆盖范围：`5063d56..522ff5e` 共 8 个 commit 的全部功能改动。
+> 覆盖范围：`5063d56..346bdd2` 共 9 个 commit 的全部功能改动。
 > 目标：不看对话历史，仅凭本文档 + 仓库代码，即可完整部署并验证当前所有功能。
 
 ---
@@ -46,6 +46,9 @@ src/brain/
 src/sensor/
 ├── main.py              WS 客户端（max_size=32MB）、_recv_loop 消息分发、5s 自动重连
 └── audio.py             音频管线：KWS 待机唤醒 / VAD 收音 / 播放循环（暂停/barge-in）
+src/brain/engines/
+├── asr_engine.py        ASR：FunASR SenseVoice-Small（已去内置重复 VAD）
+└── tts_engine.py        TTS：本地 sherpa-onnx MeloTTS 首选 → edge-tts 备用 → SAPI 兜底
 src/common/protocol.py   WS 消息类型定义（TTS_PLAY/TTS_PAUSE/TTS_RESUME/INTERRUPT…）
 skills/网上找歌/SKILL.md  找歌技能流程（网易云第一顺位）
 ```
@@ -65,6 +68,7 @@ skills/网上找歌/SKILL.md  找歌技能流程（网易云第一顺位）
 | G | 空闲主动汇报 | 800bb4c | 用户空闲 30s 补报未汇报任务结果；音乐真暂停让路后自动续播 |
 | H | 多智能体并行+统一汇总 | 4477fec | dispatch_team 并行派 N 个子 Agent；资源仲裁锁；fan-in 汇总轮 |
 | I | 状态健壮性加固 | 522ff5e | media 并发锁、启动清脏状态、汇报池 30min 保鲜、pause/resume 幂等 |
+| J | **语音延迟优化** | 346bdd2 | 端到端 4~7.8s → 约 1.4s：TTS 本地化(MeloTTS)+双模型路由+VAD 0.4s+首句抢切+去重复 VAD |
 
 ---
 
@@ -228,6 +232,30 @@ _RESOURCE_OF = {web_search/fetch_url/extract_links/download_file/netease_music/w
 | 汇报池 30min 保鲜 | `idle_report.REPORT_TTL` | 陈旧残留（测试脚本/旧进程写入）突然播报 |
 | pause/resume 幂等 | `audio.py` | 已暂停时重复 TTS_PAUSE 重复打日志 |
 
+### J. 语音延迟优化：4~7.8s → 约 1.4s（346bdd2）
+
+**先定位再动手**（实测数据，避免瞎优化）：
+
+| 环节 | 优化前 | 实测结论 |
+|---|---|---|
+| LLM 首字（极简 prompt） | 0.32s | 不是瓶颈 |
+| LLM 首字（全量 6.8k token prompt） | 0.75s | **不是瓶颈**（曾误判为 prompt 太长，实测证明无需瘦身） |
+| **edge-tts 在线合成一句** | **3~5s（最差实测 12s）** | **真凶，占端到端 70%+** |
+
+**六项改动**：
+
+1. **TTS 本地化**（`tts_engine.py` 重写）：sherpa-onnx MeloTTS（VITS，中文+英文，44.1kHz 单说话人）→ 输出 **wav**；edge-tts 降为备用；SAPI 最后兜底。线程数实测：2 线程短句 0.49s / 4 线程 0.39s / **8 线程 0.23s**（取 8）。`max_num_sentences=1` 逐句合成让首句最快出声。启动时由 `server.py::_warm` 预热（加载 ~5s + 空跑一句做图优化）
+   - **中文路径免疫（必踩坑）**：sherpa 的 C++ 层（kaldifst 读 `rule_fsts`、ifstream 读 lexicon）打不开含中文的绝对路径，报 `Error opening input stream`。解法 `_ascii_mirror()`：把 model.onnx/lexicon.txt/tokens.txt/4 个 fst 镜像到 `%TEMP%\xiaozhuo-ascii\tts-melo\`（幂等，按文件大小判断是否重拷），实际加载走镜像路径。与 ASR 的 sentencepiece 中文路径问题同病同药
+   - 读音规则 `date.fst/number.fst/phone.fst/new_heteronym.fst` 挂到 `rule_fsts`，数字日期才能读对
+   - `model.int8.onnx` 在官方包里是 0 字节坏文件，别用，用 `model.onnx`
+2. **双模型路由**（`chat.py::_pick_provider(purpose)`）：对话轮 `chat`（deepseek-chat 首字 0.3~0.75s），任务执行态 `task`（deepseek-reasoner，reasoning token 全过完才有正文，1~3s+）；`subagent.run_agent` 里码农小桌走 task，其余子 Agent 走 chat。**每轮动态判定**（`_llm_worker` 内查 `is_executing()`），任务中途 confirm 转执行态也能切过去
+3. **VAD 静音收尾 0.8 → 0.4s**（`audio.py::VAD_SIL_SEC`）：省 0.4s 固定等待。代价是语速慢时偶发切尾音，靠 20 条历史兜语义
+4. **LLM 首句抢切**（`chat.py::_llm_worker`）：首句未出声前，分句额外认 `，,：:`，第一小句（如「哎，老大，」4 字）立刻去合成——TTS 时间与首句长度成正比，抢切把首声再压 0.3~0.5s
+5. **ASR 去重复 VAD**（`asr_engine.py`）：去掉 funasr 的 `vad_model="fsmn-vad"`（感知端 VAD 已切好段并裁掉首尾静音，内部再跑一道纯属重复）；同步去掉 `merge_vad/merge_length_s` 参数（无 VAD 时无意义）。ASR 热态实测 0.10s（rtf 0.039）
+6. **下游 fmt 放行 wav**：`chat.py::_speak`、`ws.py`（听不清兜底 seq=1、值守告警 seq=2）、`task_manager.py`（任务播报 seq=800）四处原为 `if fmt == "mp3"` 且硬编码下发 `"fmt": "mp3"` → 改为 `fmt in ("mp3","wav")` 并透传真实 fmt。感知端 `miniaudio.decode` 自动识别格式，零改动
+
+**实测结果**：文字链路首声 **0.76s**（3 轮：0.76/0.76/0.75，极稳）；语音链路推算 = 0.76 + VAD 0.4 + ASR 0.2 ≈ **1.36s**，落在 1~1.5s 目标区间。音乐链路回归正常（fmt 改动不影响 seq=900 音乐通道）。
+
 ---
 
 ## 4. 提示词协议全集（`chat.py::SYSTEM_PROMPT`，部署后行为的关键）
@@ -283,7 +311,26 @@ python -m venv .venv                       # Python 3.12
 .\start.ps1 -NoBrowser        # 停止：.\stop.ps1
 ```
 
-**依赖说明：本迭代零新增 Python 依赖**。网易云加密用既有 `pycryptodome`（`Crypto.Cipher.AES`），网络用既有 `requests`，WS 用既有 `websockets`（≥13，注意 14.x 默认 max_size=1MB 已在代码显式覆盖）。
+**依赖说明：本迭代零新增 Python 依赖**。网易云加密用既有 `pycryptodome`（`Crypto.Cipher.AES`），网络用既有 `requests`，WS 用既有 `websockets`（≥13，注意 14.x 默认 max_size=1MB 已在代码显式覆盖）；本地 TTS 用既有 `sherpa-onnx`（KWS 已在用），但**需额外下载 MeloTTS 模型（159MB，不入 git）**：
+
+```powershell
+# 目标：models/tts/vits-melo-tts-zh_en/ 内含 model.onnx(162MB) lexicon.txt tokens.txt
+#       及读音规则 date.fst number.fst phone.fst new_heteronym.fst
+mkdir models\tts -Force
+curl.exe -L -o models\tts\melo.tar.bz2 https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-melo-tts-zh_en.tar.bz2
+tar -xjf models\tts\melo.tar.bz2 -C models\tts
+```
+
+模型缺失不会报错中断：`tts_engine` 自动降级 edge-tts（在线，一句 3~5s，对话明显变慢）。db 开关 `tts_local=false` 可强制用 edge-tts 音色（晓晓）。
+
+**双模型配置（必需，否则语音提速不生效）**：控制台「模型接入」页配两个 provider（可共用同一 Key）：
+
+| 名称 | model | purposes | 用途 |
+|---|---|---|---|
+| DeepSeek-Chat(快答) | `deepseek-chat` | `chat` | 日常对话/语音轮，首字 0.3~0.75s |
+| DeepSeek-Reasoner(深度) | `deepseek-reasoner` | `task` | 任务执行态 + 码农小桌子 Agent，质量优先 |
+
+路由在 `chat.py::_pick_provider(purpose)`：对话轮传 `chat`，`task_manager.is_executing()` 为真时传 `task`；无匹配用途时回退到任意 chat 用途、再回退第一个启用项（只配一个也能跑，仅不提速）。
 
 ---
 
@@ -305,8 +352,11 @@ HTTP 直调工具：`POST http://127.0.0.1:8100/api/tools/{name}`，body 为 arg
 | 10 | 资源锁 | 并发两路 web_search（或跑白盒） | 同资源串行执行不重叠 |
 | 11 | 被打断衔接 | 小桌长回答中喊唤醒词补充要求 | 掐播报、听完、结合 20 条历史衔接回答（不重头复述） |
 | 12 | 重启清脏 | playing 状态下重启大脑 | 启动后 media_state 为空（LLM 不会误报在放歌） |
+| 13 | 语音首声延迟 | 控制台发「你好，简短回我一句」，同时盯 `data/run/sensor-audio.log` | 发送到出现 `入队 TTS 段：seq=1` 应 **≤1.2s**（实测 0.76s）；语音输入另加 VAD 0.4s + ASR ~0.2s，合计约 1.4s |
+| 14 | 本地 TTS 生效 | 查启动事件 `tts_warmed` | state=「已上线」（sherpa-onnx MeloTTS）；若为「本地模型缺失」则模型未下好，已降级 edge-tts（首声会变 3~5s） |
+| 15 | 双模型路由 | 查 `/api/providers`；对话一轮后看 events 里的模型调用 | chat 用途→deepseek-chat；任务执行态→deepseek-reasoner |
 
-**白盒测试脚本**在开发机 `.temp/`（不入 git）：test_netease.py(18) / test_dsml_play.py(11) / test_p0.py(22) / test_followup.py(12) / test_idle_report.py(26) / test_t567.py(24) / test_pause_fix.py(10)。部署侧可按 §7 表格用 HTTP API 等价验证。
+**白盒测试脚本**在开发机 `.temp/`（不入 git）：test_netease.py(18) / test_dsml_play.py(11) / test_p0.py(22) / test_followup.py(12) / test_idle_report.py(26) / test_t567.py(24) / test_pause_fix.py(10) / test_latency.py（ASR闭环+端到端计时）。部署侧可按 §7 表格用 HTTP API 等价验证。
 
 ---
 
@@ -322,9 +372,11 @@ HTTP 直调工具：`POST http://127.0.0.1:8100/api/tools/{name}`，body 为 arg
 8. **`_LOOP` 访问器**：`ws.py::_loop_ref()`（模块级 `_LOOP` 由 device_endpoint 首次连接时赋值）——所有后台线程注入对话轮都靠它；**大脑重启后须有感知端连过一次 `_LOOP` 才非空**，此前 followup/idle/team 的注入会走「事件循环不可用」兜底（转 idle 池，不丢）
 9. **进程外脚本慎写 db**：开发机曾发生测试脚本残留 pending_reports 被服务哨兵捡起播报（双 pause 噪音根因）——部署环境无此问题，二次开发时注意
 10. **唤醒词**：宣传语「小弟」，实际判定 `"小桌" in kw`（以 `models/kws/keywords.txt` 注册词为准，两处需一致）
+11. **本地 TTS 音色**：MeloTTS 只有一个说话人（sid=0，女声），与 edge-tts 晓晓音色不同；想要晓晓就把 db `tts_local` 置 false（代价：每句慢 3~5s）。本地合成对 `「」` 等引号会报 OOV 并忽略，不影响发音
+12. **语音延迟已接近物理下限**：当前约 1.4s 的构成是 VAD 0.4 + ASR 0.2 + LLM 首字 0.3~0.75 + TTS 首句 0.23。再往下压需要流式 ASR（边说边识）与真全双工，工程量以周计，收益约 0.3s，不建议现阶段做
 
 ---
 
-*文档版本：2026-12-10 · 对应 commit 522ff5e · 由本轮开发过程实录整理*
+*文档版本：2026-12-10 · 对应 commit 346bdd2 · 由本轮开发过程实录整理*
 
 > AI生成
