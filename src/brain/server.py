@@ -39,6 +39,14 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             asr_engine.STATE.update({"state": "异常", "note": f"{type(e).__name__}（torch/模型未就绪）"})
             db.log_event("asr_warm_failed", {"error": str(e)[:120]})
+        # 2026-12-10 延迟优化：本地 TTS（MeloTTS）一并预热——加载+图优化+空跑，首句才够快
+        try:
+            from src.brain.engines import tts_engine
+
+            tts_engine.get_local_tts()
+            db.log_event("tts_warmed", {"state": tts_engine.STATE.get("state")})
+        except Exception as e:
+            db.log_event("tts_warm_failed", {"error": str(e)[:120]})
 
     threading.Thread(target=_warm, daemon=True).start()
 

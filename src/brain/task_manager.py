@@ -267,11 +267,11 @@ def _tts_say(text: str) -> None:
         if not dev or not text:
             return
         fmt, data = tts_engine.synth(text)
-        if fmt == "mp3" and data:
+        if fmt in ("mp3", "wav") and data:
             import base64 as b64
 
             sync_send(dev, protocol.make(protocol.TTS_PLAY, "brain", {
-                "seq": 800, "fmt": "mp3",
+                "seq": 800, "fmt": fmt,
                 "audio_b64": b64.b64encode(data).decode("ascii"),
                 "text": text,
             }))

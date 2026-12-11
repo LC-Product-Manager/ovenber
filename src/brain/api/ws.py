@@ -172,10 +172,10 @@ async def _handle_speech(device_id: str, data: dict) -> None:
         from src.brain.engines import tts_engine
 
         fmt, d = await _aio.to_thread(tts_engine.synth, "抱歉，我没太听清，可以再说一次吗？")
-        if fmt == "mp3" and d:
+        if fmt in ("mp3", "wav") and d:
             await hub.send_to(device_id, protocol.make(
                 protocol.TTS_PLAY, "brain",
-                {"seq": 1, "fmt": "mp3", "audio_b64": _b64.b64encode(d).decode("ascii"),
+                {"seq": 1, "fmt": fmt, "audio_b64": _b64.b64encode(d).decode("ascii"),
                  "text": "抱歉，我没太听清，可以再说一次吗？"}))
         return
     await _chat.run_turn(device_id, text, "voice", speaker=spk)
@@ -210,10 +210,10 @@ async def _guard_publish(alert: dict | None) -> None:
         if not dev:
             return
         fmt, d = await _aio.to_thread(tts_engine.synth, alert.get("msg", ""))
-        if fmt == "mp3" and d:
+        if fmt in ("mp3", "wav") and d:
             await hub.send_to(dev, protocol.make(
                 protocol.TTS_PLAY, "brain",
-                {"seq": 2, "fmt": "mp3", "audio_b64": _b64.b64encode(d).decode("ascii"),
+                {"seq": 2, "fmt": fmt, "audio_b64": _b64.b64encode(d).decode("ascii"),
                  "text": alert.get("msg", "")},
             ))
     except Exception as e:

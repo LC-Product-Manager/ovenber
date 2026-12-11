@@ -27,7 +27,8 @@ SR = 16000
 MIN_DUR_SEC = 0.3       # 过短视为误触
 AWAKE_TIMEOUT = 90      # 活跃无交互回落秒数
 VAD_THRES_RMS = 700.0   # 人声 RMS 门槛（16bit PCM）
-VAD_SIL_SEC = 0.8       # 静音收尾秒数
+VAD_SIL_SEC = 0.4       # 静音收尾秒数（2026-12-10 延迟优化 0.8→0.4：省 0.4s 固定等待；
+                        # 代价是语速慢时偶发尾音被切，靠 ASR 上下文+20条历史兜语义）
 VAD_MAX_SEC = 30.0      # 单段最长
 
 

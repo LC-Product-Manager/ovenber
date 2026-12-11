@@ -225,10 +225,16 @@ class ChatTurn:
     # ---------- LLM Provider ----------
 
     @staticmethod
-    def _pick_provider() -> dict | None:
+    def _pick_provider(purpose: str = "chat") -> dict | None:
+        """2026-12-10 双模型路由：purpose=chat→快答模型（语音对话，首字 0.3~0.5s）；
+        purpose=task→深度模型（任务执行态/代码类，质量优先）。
+        无匹配用途时回退：先找任意 chat 用途，再取第一个启用的。"""
         ps = db.get_setting("model_providers", [])
         enabled = [p for p in ps if p.get("enabled")]
-        for p in enabled:  # 优先 chat 用途
+        for p in enabled:
+            if purpose in (p.get("purposes") or []):
+                return p
+        for p in enabled:
             if "chat" in (p.get("purposes") or []):
                 return p
         return enabled[0] if enabled else None
@@ -236,7 +242,14 @@ class ChatTurn:
     def _llm_worker(self, q: "queue.Queue[tuple]" ) -> None:
         """线程：拉 LLM SSE 流 → 分句入队"""
         try:
-            p = self._pick_provider()
+            # 2026-12-10 延迟优化：每轮动态选模——任务执行态用深度模型，普通对话用快答模型
+            try:
+                from src.brain import task_manager as _tm0
+
+                _purpose = "task" if _tm0.is_executing() else "chat"
+            except Exception:
+                _purpose = "chat"
+            p = self._pick_provider(_purpose)
             if not p:
                 q.put(("err", "还没配置大模型（先到管理窗口「模型接入」页添加 DeepSeek 并填好 Key）"))
                 return
@@ -261,6 +274,7 @@ class ChatTurn:
                     q.put(("err", f"模型接口返回 {r.status_code}（检查 Key/余额/地址）"))
                     return
                 buf = ""
+                first_out = False   # 2026-12-10 首句抢切：第一句额外认逗号/冒号，尽早出声
                 for raw in r.iter_lines(decode_unicode=True):
                     if self.cancel.is_set():
                         break
@@ -277,11 +291,12 @@ class ChatTurn:
                         continue
                     buf += delta
                     self.full_reply += delta
-                    # 分句：遇句末标点 或 无标点超长
+                    # 分句：遇句末标点 或 无标点超长；首句未出声前逗号也切（降低首次发声延迟）
                     while True:
                         cut = -1
+                        enders = SENTENCE_END if first_out else (SENTENCE_END + "，,：:")
                         for i, ch in enumerate(buf):
-                            if ch in SENTENCE_END:
+                            if ch in enders:
                                 cut = i
                                 break
                         if cut < 0 and len(buf) >= _SENT_TARGET:
@@ -292,6 +307,7 @@ class ChatTurn:
                         buf = buf[cut + 1:]
                         if sent:
                             q.put(("sent", sent))
+                            first_out = True
                 if buf.strip() and not self.cancel.is_set():
                     q.put(("sent", buf.strip()))
             q.put(("end", None))
@@ -610,7 +626,7 @@ class ChatTurn:
         fmt, data = await asyncio.to_thread(tts_engine.synth, text)
         if self.cancel.is_set():
             return
-        if fmt == "mp3" and data:
+        if fmt in ("mp3", "wav") and data:
             self.tts_seq += 1
             try:
                 from src.brain.api.sse import broadcast
@@ -621,7 +637,7 @@ class ChatTurn:
                 pass  # 动效通道异常绝不影响对话主链路
             await self._send(
                 protocol.TTS_PLAY,
-                {"seq": self.tts_seq, "fmt": "mp3", "audio_b64": base64.b64encode(data).decode("ascii"), "text": text},
+                {"seq": self.tts_seq, "fmt": fmt, "audio_b64": base64.b64encode(data).decode("ascii"), "text": text},
             )
 
 

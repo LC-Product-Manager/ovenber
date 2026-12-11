@@ -85,17 +85,9 @@ def get_model():
         _patch_sentencepiece_unicode()
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         path = _local_snapshot() or "iic/SenseVoiceSmall"
-        try:
-            model = AutoModel(
-                model=path,
-                vad_model="fsmn-vad",           # 切换内置 VAD：裁掉首尾静音
-                vad_kwargs={"max_single_segment_time": 30000},
-                device=device,
-                disable_update=True,
-            )
-        except Exception:
-            # VAD 模型缺失/加载失败时降级为裸识别（PTT 场景仍可用）
-            model = AutoModel(model=path, device=device, disable_update=True)
+        # 2026-12-10 延迟优化：去掉 fsmn-vad——感知端 VAD 已切好段并裁掉首尾静音，
+        # funasr 内部再跑一道 VAD 是重复劳动（多 0.1~0.2s + 多加载一个模型）
+        model = AutoModel(model=path, device=device, disable_update=True)
         _model = model
         STATE.update({"state": "已加载", "note": f"SenseVoice-Small · {device}"})
         return _model
@@ -136,8 +128,6 @@ def transcribe(wav_bytes: bytes) -> tuple[str, float]:
         language="auto",
         use_itn=True,
         batch_size_s=60,
-        merge_vad=True,
-        merge_length_s=15,
     )
     from funasr.utils.postprocess_utils import rich_transcription_postprocess
 

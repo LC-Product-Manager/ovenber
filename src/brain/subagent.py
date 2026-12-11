@@ -83,7 +83,8 @@ def run_agent(name: str, mission: str, max_rounds: int = 5) -> dict:
     from src.brain.chat import ChatTurn
     from src.common.crypto import unprotect
 
-    p = ChatTurn._pick_provider()
+    # 2026-12-10 双模型路由：代码类子 Agent 用深度模型（质量优先），其余用快答模型（快且省）
+    p = ChatTurn._pick_provider("task" if name in ("码农小桌",) else "chat")
     if not p:
         return {"ok": False, "error": "大模型未配置（管理窗口「模型接入」页）"}
     key = unprotect(p.get("key_enc", ""))
