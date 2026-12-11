@@ -11,6 +11,7 @@ import asyncio
 import base64
 import json
 import queue
+import re
 import threading
 import time
 
@@ -36,6 +37,8 @@ SYSTEM_PROMPT = (
     "【任务闭环铁律】干任何活都走闭环，绝不沉默傻干：\n"
     "0.【查证优先】说「我先看看/正在去找/我去查查」之后，本回合内必须真的调相应工具拿到实际结果，"
     "绝不许答应之后一个工具不调就结束回合（用户会当你正在干活，实际什么都没发生）。"
+    "【言行一致】回复里承诺动作（「这就换」「马上放」「我去查」）时，同一轮必须输出 [[TOOL]] 块真调工具——"
+    "承诺文本和工具调用一起出；不打算执行就别承诺（系统会检测光说不做并强制纠偏）。"
     "拒绝或给出否定结论（如「曲库没有」「网上下不了」）前，必须先实际调用工具查证，"
     "绝不凭先验猜测（歌名/常识/名气）直接拒绝或下结论。\n"
     "1. 开工前先想一步：需要的资源齐不齐（曲库有没有歌、搜索 Key 配没配、设备在不在线）。\n"
@@ -147,6 +150,40 @@ TOOL_PROMPT = (
     "5) 纯聊天不碰工具。"
 )
 SENTENCE_END = "。！？!?；;\n"
+
+# 2026-12-11 言行一致兜底：口头承诺模式检测（chat 模型偶发只答应不调工具，真机实锤三次）。
+# 命中条件：句中含「紧迫副词/承诺前缀 + 动作动词」且该句不是疑问句。
+_PROMISE_RE = re.compile(
+    r"(?:"
+    r"(?:这就|马上就?|立刻|立即|现在|稍等|等我|我来)"   # 紧迫副词/承诺前缀
+    r"|(?:给你|帮你|为您)"                              # 服务性前缀
+    r")"
+    r"[^。！？!?；;\n？?]{0,10}?"
+    r"(?:换|放|播|查|搜|找|下载|整理|打开|安排|推荐|挑|选|动手|弄|搞)"
+)
+# 疑问句式（征求意愿而非承诺）——白盒实锤「要不要我给你换一首？」曾被误判
+_QUESTION_RE = re.compile(r"(要不要|好不好|需不需要|是不是|可以吗|行不行|行吗|好吗|如何|怎样|怎么样)")
+# 条件性/后续性提议（真机实锤误判：「跟我说个方向，我再给你换」是等用户输入的提议，
+# 不是当场承诺）——句中含条件词且无紧迫副词时不算承诺
+_COND_RE = re.compile(r"(再给|再帮|随时|如果|要是|想听|想要|跟我说|告诉我|需要的话|下次)")
+_URGENT_RE = re.compile(r"(这就|马上|立刻|立即|现在)")
+
+
+def _looks_like_promise(text: str) -> bool:
+    """检测回复是否含未兑现的行动承诺（逐句判；疑问句、条件性提议不算）。"""
+    if not text:
+        return False
+    for sent in re.split(r"(?<=[。！？!?\n；;])", text):   # lookbehind 保留标点，疑问号不被吃
+        s = sent.strip()
+        if not s:
+            continue
+        if "？" in s or "?" in s or s.endswith(("吗", "呢", "吧")) or _QUESTION_RE.search(s):
+            continue   # 疑问句（「要不要我给你换一首？」）不是承诺
+        if _COND_RE.search(s) and not _URGENT_RE.search(s):
+            continue   # 条件性提议（「跟我说方向我再给你换」）不是当场承诺
+        if _PROMISE_RE.search(s):
+            return True
+    return False
 _SENT_TARGET = 64  # 无标点长句强制切分（保流式）
 
 
@@ -448,6 +485,7 @@ class ChatTurn:
         max_rounds = 15 if _tm.is_executing() else 3
         round_n = 0
         cont_n = 0     # 执行中任务的“空回复续跑”计数（防 LLM 沉默把任务挂死）
+        say_n = 0      # 2026-12-11 “言行一致”纠偏计数（口头承诺却零工具调用时注入执行指令）
         while round_n < max_rounds:
             round_n += 1
             # 2026-12-09：任务在本轮对话中途经 task_confirm 转入执行态 → 动态放宽轮预算
@@ -500,7 +538,22 @@ class ChatTurn:
                     ]
                     self.full_reply = ""
                     continue
-                break   # 纯聊天轮（或续跑额度用尽），结束
+                # 2026-12-11 言行一致兜底：整轮零工具调用却口头承诺了动作（chat 模型抖动，
+                # 真机实锤「马上换」但 reply_len=24 无 tool_call）→ 注入纠偏指令逼它立刻执行，最多 2 次。
+                # 本轮已调过工具则不触发——干了活的轮里「回头再给你换」是正常客套不是空承诺
+                if (say_n < 2 and not self.interrupted and not self.tools_used
+                        and _looks_like_promise(self.full_reply)):
+                    say_n += 1
+                    db.log_event("say_do_guard", {"n": say_n, "reply": (self.full_reply or "")[:80]})
+                    self.messages = self.messages + [
+                        {"role": "assistant", "content": self.full_reply},
+                        {"role": "user", "content": "[system] 言行一致检测：你刚才口头承诺了要执行动作，但没有调用任何工具。"
+                                  "禁止光说不做——现在立即调用相应工具完成你承诺的动作；"
+                                  "确实无法执行才如实说明原因。不要重复承诺话术。"},
+                    ]
+                    self.full_reply = ""
+                    continue
+                break   # 纯聊天轮（或续跑/纠偏额度用尽），结束
 
             # 执行并记录工具气泡
             results = []
